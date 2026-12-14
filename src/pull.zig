@@ -126,8 +126,7 @@ const Download = struct {
         if (d.cache) |*cache| cache.deinit();
     }
 
-    fn fetch(d: *Download, requests: []Output) !void {
-        if (requests.len == 0) return;
+    fn fetch(d: *Download, requests: []Output, writer: *Io.File.Writer) !void {
         if (d.client == null or d.sync.expiring()) {
             const fresh = try d.sync.hub.connect(false);
             if (d.client) |*client| client.deinit();
@@ -137,7 +136,7 @@ const Download = struct {
         const client = &d.client.?;
         if (requests.len > 1) return client.downloadManyConcurrent(requests, 4);
         const req = requests[0];
-        _ = try client.download(req.id, req.writer, .{ .window = 16, .base = req.base });
+        _ = try client.download(req.id, writer, .{ .window = 16, .base = req.base });
     }
 
     fn restore(d: *Download, batch: []const Want, more: bool) !void {
@@ -152,6 +151,7 @@ const Download = struct {
         var last: Str = "";
         var dir = d.root;
         var requests: [batch_limit]Output = undefined;
+        var single: ?*Io.File.Writer = null;
         var count: usize = 0;
         for (batch, targets) |want, *target| {
             errdefer std.log.err("cannot restore {f}", .{std.zig.fmtString(want.path)});
@@ -165,11 +165,12 @@ const Download = struct {
             dir = parent.dir;
             last = path;
             if (try target.request(s, d.root, want, &d.known)) |output| {
+                single = &target.writer;
                 requests[count] = output;
                 count += 1;
             }
         }
-        try d.fetch(requests[0..count]);
+        if (single) |writer| try d.fetch(requests[0..count], writer);
 
         // Validate the entire batch before making any of its temporary files visible.
         for (batch, targets) |want, *target| {
