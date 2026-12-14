@@ -132,9 +132,10 @@ fn listBucket(hub: *Hub, arena: mem.Allocator, id: Str, opts: *Options) !Hub.Tre
     const filter = if (!opts.push and opts.paths.items.count() != 0) &opts.paths else null;
     return hub.list(arena, filter) catch |err| {
         if (!opts.push or err != error.BucketNotFound) return err;
-        if (!opts.dry) try hub.create();
-        const verb = if (opts.dry) "would create" else "created";
-        std.debug.print("{s} private bucket {s}\n", .{ verb, id });
+        if (opts.dry)
+            std.debug.print("would create private bucket {s}\n", .{id})
+        else
+            hub.startCreate(id);
         return .empty;
     };
 }
@@ -163,6 +164,7 @@ fn run(init: std.process.Init) !void {
         .bearer = try token(init),
     };
     defer hub.http.deinit();
+    errdefer hub.waitCreated() catch {};
     if (opts.push and hub.bearer == null) return error.TokenRequired;
 
     const mode: Parent.OpenMode = if (opts.push and !partial) .iterate else .access;

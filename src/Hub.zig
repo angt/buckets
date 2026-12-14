@@ -12,6 +12,7 @@ origin: Str,
 bearer: ?Str,
 base: Str = "",
 expires: i64 = 0,
+creating: ?std.Io.Future(anyerror!void) = null,
 
 pub const File = struct {
     id: xet.Hash,
@@ -101,11 +102,23 @@ pub fn list(h: *Hub, arena: Allocator, filter: ?*Paths) !Tree {
     return files;
 }
 
-pub fn create(h: *Hub) !void {
+pub fn startCreate(h: *Hub, id: Str) void {
+    h.creating = h.http.io.async(create, .{ h, id });
+}
+
+fn create(h: *Hub, id: Str) anyerror!void {
     var scratch = std.heap.ArenaAllocator.init(h.http.allocator);
     defer scratch.deinit();
     var body = "{\"visibility\":\"private\"}".*;
     _ = try h.request(scratch.allocator(), h.base, .{ .create = &body });
+    std.debug.print("created private bucket {s}\n", .{id});
+}
+
+pub fn waitCreated(h: *Hub) !void {
+    if (h.creating) |*task| {
+        defer h.creating = null;
+        try task.await(h.http.io);
+    }
 }
 
 pub fn connect(h: *Hub, push: bool) !xet.Client {
