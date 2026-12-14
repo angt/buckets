@@ -134,7 +134,7 @@ const Download = struct {
             if (d.cache) |*cache| d.client.?.cache = cache;
         }
         const client = &d.client.?;
-        if (requests.len > 1) return client.downloadManyConcurrent(requests, 4);
+        if (requests.len > 1) return client.downloadManyConcurrent(requests, if (d.cache == null) 8 else 16);
         const req = requests[0];
         _ = try client.download(req.id, writer, .{ .window = 16, .base = req.base });
     }
