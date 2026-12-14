@@ -1,0 +1,105 @@
+const Sync = @This();
+const std = @import("std");
+const Io = std.Io;
+const xet = @import("xet");
+const Hub = @import("Hub.zig");
+const Index = @import("Index.zig");
+const Str = []const u8;
+const Hash = xet.Hash;
+const gpa = std.heap.smp_allocator;
+
+io: Io,
+arena: std.mem.Allocator,
+hub: *Hub,
+tree: Hub.Tree,
+buffer: []u8,
+index: *Index,
+save_index: bool,
+dry: bool,
+cache: bool,
+checksum: bool,
+changed: usize = 0,
+same: usize = 0,
+bytes: u64 = 0,
+
+pub fn change(s: *Sync, path: Str, size: u64) void {
+    s.changed += 1;
+    s.bytes += size;
+    if (s.dry) std.debug.print("  {f}\n", .{std.zig.fmtString(path)});
+}
+
+pub fn remember(s: *Sync, key: Hash, id: Hash) !void {
+    if (s.save_index) try s.index.remember(s.arena, key, id);
+}
+
+const Direction = enum { push, pull };
+
+pub fn skipByTime(
+    s: *Sync,
+    path: Str,
+    local: Io.File.Stat,
+    remote: *const Hub.File,
+    direction: Direction,
+) !bool {
+    if (s.checksum or local.size != remote.size) return false;
+    const time = remote.mtime orelse return false;
+    const source, const dest = switch (direction) {
+        .push => .{ local.mtime, time },
+        .pull => .{ time, local.mtime },
+    };
+    if (source.nanoseconds - dest.nanoseconds > std.time.ns_per_s) return false;
+    // A time match alone cannot establish the local content ID.
+    if (s.save_index and s.index.old.count() != 0) {
+        const key = Index.key(path, local);
+        if (s.index.old.get(key)) |id| try s.remember(key, id);
+    }
+    return true;
+}
+
+pub const Capture = union(enum) {
+    none,
+    // Chunks borrow the buffer only when it holds the entire file.
+    chunks: *std.ArrayList(xet.chunker.Chunk),
+    nodes: *std.ArrayList(xet.hash.Node),
+};
+
+pub const max_nodes = 128 * 1024;
+
+fn record(tree: *xet.hash.Aggregator, capture: Capture, chunk: xet.chunker.Chunk) !void {
+    const node: xet.hash.Node = .{ .hash = chunk.hash, .size = chunk.data.len };
+    try tree.add(node);
+    switch (capture) {
+        .none => {},
+        .chunks => |list| try list.append(gpa, chunk),
+        .nodes => |list| if (list.items.len < max_nodes) try list.append(gpa, node),
+    }
+}
+
+pub fn hashFile(
+    s: *Sync,
+    file: Io.File,
+    size: u64,
+    copy: ?*Io.Writer,
+    capture: Capture,
+) !Hash {
+    var chunker: xet.chunker.Chunker = .init();
+    defer chunker.deinit(gpa);
+    var tree: xet.hash.Aggregator = .{};
+    var offset: u64 = 0;
+    while (offset < size) {
+        const part = s.buffer[0..@min(size - offset, s.buffer.len)];
+        if (try file.readPositionalAll(s.io, part, offset) != part.len) return error.FileChanged;
+        offset += part.len;
+        if (copy) |writer| try writer.writeAll(part);
+        var it: xet.chunker.Iterator = .{ .io = s.io, .input = part, .final = offset == size };
+        while (try it.next(&chunker, gpa)) |chunk|
+            try record(&tree, capture, chunk);
+    }
+    if ((try chunker.finish(gpa)).chunk) |chunk|
+        try record(&tree, capture, chunk);
+    return tree.fileHash();
+}
+
+pub fn expiring(s: *Sync) bool {
+    return Io.Timestamp.now(s.io, .real).toSeconds() + 30 >= s.hub.expires;
+}

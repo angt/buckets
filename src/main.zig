@@ -1,0 +1,259 @@
+const std = @import("std");
+const Io = std.Io;
+const mem = std.mem;
+const Str = []const u8;
+const Hub = @import("Hub.zig");
+const Index = @import("Index.zig");
+const Sync = @import("Sync.zig");
+const Paths = @import("Paths.zig");
+const Parent = @import("Parent.zig");
+const push = @import("push.zig");
+const pull = @import("pull.zig");
+
+// Skip the 256 KiB per-thread signal stack when the crash handler is off.
+pub const std_options: std.Options = if (!std.debug.default_enable_segfault_handler)
+    .{ .signal_stack_size = null }
+else
+    .{};
+
+const usage =
+    \\Usage
+    \\  buckets push BUCKET [PATH...]
+    \\  buckets pull BUCKET [PATH...]
+    \\
+    \\BUCKET is NAME on your account or hf://OWNER/NAME.
+    \\With no paths, sync ./NAME with the bucket root.
+    \\Files and directories keep their paths relative to the current directory.
+    \\Use . or DIR/. alone to sync the contents with the bucket root.
+    \\
+    \\  buckets push toto-test toto/.
+    \\  buckets push toto models config.json
+    \\  buckets pull toto models config.json
+    \\
+    \\Push creates missing buckets privately. Sync keeps destination-only files.
+    \\  --checksum  Compare contents even when size and time match
+    \\  --dry-run   Show changes without writing
+    \\  --no-cache  Ignore the file index and Xet caches
+    \\  --          End options
+    \\  -h, --help  Print this help
+    \\
+    \\Set HF_TOKEN or use hf auth login. Public pulls accept an explicit
+    \\hf://OWNER/NAME or hf://buckets/OWNER/NAME without a token.
+    \\
+;
+
+const Options = struct {
+    push: bool,
+    name: Str = "",
+    owner: ?Str = null,
+    paths: Paths = .{},
+    dry: bool = false,
+    cache: bool = true,
+    checksum: bool = false,
+
+    fn parseBucket(o: *Options, arg: Str) !void {
+        if (mem.cutPrefix(u8, arg, "hf://")) |uri| {
+            const path = mem.cutPrefix(u8, uri, "buckets/") orelse uri;
+            const id = mem.trimEnd(u8, path, "/");
+            const owner, const name = mem.cutScalar(u8, id, '/') orelse return error.InvalidBucket;
+            if (!Hub.validName(owner)) return error.InvalidBucket;
+            o.owner = owner;
+            o.name = name;
+        } else o.name = arg;
+        if (!Hub.validName(o.name)) return error.InvalidBucket;
+    }
+
+    fn parse(arena: mem.Allocator, args: []const Str) !Options {
+        if (args.len == 0) return error.Usage;
+        const is_push = mem.eql(u8, args[0], "push");
+        if (!is_push and !mem.eql(u8, args[0], "pull")) return error.Usage;
+        var opts: Options = .{ .push = is_push };
+        var literal = false;
+        for (args[1..]) |arg| {
+            if (literal or !mem.startsWith(u8, arg, "-")) {
+                if (opts.name.len == 0) {
+                    try opts.parseBucket(arg);
+                } else try opts.paths.add(arena, arg);
+            } else if (mem.eql(u8, arg, "--")) {
+                literal = true;
+            } else if (mem.eql(u8, arg, "--no-cache")) {
+                opts.cache = false;
+            } else if (mem.eql(u8, arg, "--checksum")) {
+                opts.checksum = true;
+            } else if (mem.eql(u8, arg, "--dry-run")) {
+                opts.dry = true;
+            } else return error.Usage;
+        }
+        if (opts.name.len == 0) return error.Usage;
+        return opts;
+    }
+};
+
+fn tokenPath(init: std.process.Init) !?Str {
+    const env = init.environ_map;
+    const arena = init.arena.allocator();
+    const join = Io.Dir.path.join;
+    if (env.get("HF_TOKEN_PATH")) |path| return path;
+    if (env.get("HF_HOME")) |home| return try join(arena, &.{ home, "token" });
+    if (env.get("XDG_CACHE_HOME")) |cache|
+        return try join(arena, &.{ cache, "huggingface", "token" });
+    const home = env.get("HOME") orelse return null;
+    return try join(arena, &.{ home, ".cache", "huggingface", "token" });
+}
+
+fn token(init: std.process.Init) !?Str {
+    const arena = init.arena.allocator();
+    const raw = init.environ_map.get("HF_TOKEN") orelse blk: {
+        const path = try tokenPath(init) orelse return null;
+        const cwd = Io.Dir.cwd();
+        const limit: Io.Limit = .limited(16 << 10);
+        break :blk cwd.readFileAlloc(init.io, path, arena, limit) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+    };
+    const value = mem.trim(u8, raw, " \r\n\t");
+    if (value.len == 0) return null;
+    if (mem.findAny(u8, value, "\r\n") != null) return error.InvalidToken;
+    return try std.fmt.allocPrint(arena, "Bearer {s}", .{value});
+}
+
+fn openIndex(init: std.process.Init, root: ?Io.Dir, opts: *const Options) Index {
+    if (!opts.cache or opts.dry) return .{};
+    const dir = root orelse return .{};
+    const home = init.environ_map.get("HOME") orelse return .{};
+    return Index.open(init.io, init.arena.allocator(), home, dir, !opts.checksum) catch |err| {
+        std.log.warn("cache unavailable ({s})", .{@errorName(err)});
+        return .{};
+    };
+}
+
+fn listBucket(hub: *Hub, arena: mem.Allocator, id: Str, opts: *Options) !Hub.Tree {
+    const filter = if (!opts.push and opts.paths.items.count() != 0) &opts.paths else null;
+    return hub.list(arena, filter) catch |err| {
+        if (!opts.push or err != error.BucketNotFound) return err;
+        if (!opts.dry) try hub.create();
+        const verb = if (opts.dry) "would create" else "created";
+        std.debug.print("{s} private bucket {s}\n", .{ verb, id });
+        return .empty;
+    };
+}
+
+fn run(init: std.process.Init) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+    const args = (try init.minimal.args.toSlice(arena))[1..];
+    if (args.len == 0) return Io.File.stdout().writeStreamingAll(io, usage);
+    for (args) |arg| {
+        if (mem.eql(u8, arg, "--")) break;
+        if (mem.eql(u8, arg, "--help") or mem.eql(u8, arg, "-h"))
+            return Io.File.stdout().writeStreamingAll(io, usage);
+    }
+    var opts = try Options.parse(arena, args);
+    const local = opts.paths.resolve(opts.name);
+    const paths = opts.paths.items.keys();
+    const partial = paths.len != 0;
+
+    const endpoint = init.environ_map.get("HF_ENDPOINT") orelse "https://huggingface.co";
+    const origin = mem.trimEnd(u8, endpoint, "/");
+    if (!Hub.trusted(origin)) return error.InvalidEndpoint;
+    var hub: Hub = .{
+        .http = .{ .allocator = std.heap.smp_allocator, .io = io },
+        .origin = origin,
+        .bearer = try token(init),
+    };
+    defer hub.http.deinit();
+    if (opts.push and hub.bearer == null) return error.TokenRequired;
+
+    const mode: Parent.OpenMode = if (opts.push and !partial) .iterate else .access;
+    var root: ?Io.Dir = Parent.openRoot(io, local, mode) catch |err|
+        if (!opts.push and err == error.FileNotFound) null else return err;
+    defer if (root) |dir| dir.close(io);
+    const sources = if (opts.push) try push.sources(io, arena, root.?, paths) else &.{};
+    const id = try hub.select(arena, opts.owner, opts.name);
+    const tree = try listBucket(&hub, arena, id, &opts);
+    if (root == null and !opts.dry) root = try Parent.openRoot(io, local, .create);
+
+    var index = openIndex(init, root, &opts);
+    defer if (index.dir) |dir| dir.close(io);
+    var sync: Sync = .{
+        .io = io,
+        .arena = arena,
+        .hub = &hub,
+        .tree = tree,
+        .buffer = try arena.alloc(u8, 2 << 20),
+        .index = &index,
+        .save_index = !partial and index.dir != null,
+        .dry = opts.dry,
+        .cache = opts.cache,
+        .checksum = opts.checksum,
+    };
+    if (opts.push) try push.run(&sync, root.?, sources) else try pull.run(&sync, root);
+    if (sync.save_index) index.save(io) catch |err|
+        std.log.warn("cannot save cache ({s})", .{@errorName(err)});
+
+    const prefix = if (opts.dry) "dry run  " else "";
+    const action = if (opts.push) "push" else "pull";
+    std.debug.print("{s}{s} {s}  {d} changed, {d} unchanged, {d} bytes changed\n", .{
+        prefix, action, id, sync.changed, sync.same, sync.bytes,
+    });
+}
+
+pub fn main(init: std.process.Init) void {
+    run(init) catch |err| {
+        const message: ?Str = switch (err) {
+            error.Usage => usage,
+            error.TokenRequired => "Set HF_TOKEN or use hf auth login. " ++
+                "Use hf://owner/name for an anonymous pull.\n",
+            error.Unauthorized, error.Forbidden => "Access denied. " ++
+                "Check the bucket name and token permissions.\n",
+            error.BucketNotFound => "Bucket not found. Check the owner and bucket name.\n",
+            else => null,
+        };
+        if (message) |text| {
+            std.debug.print("{s}", .{text});
+        } else std.debug.print("buckets failed ({s})\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+}
+
+test {
+    _ = @import("parse.zig");
+    _ = @import("Index.zig");
+    _ = @import("pull.zig");
+}
+
+test "bucket first and explicit root" {
+    const a = std.testing.allocator;
+    var opt = try Options.parse(a, &.{ "pull", "toto" });
+    try std.testing.expectEqualStrings("toto", opt.paths.resolve(opt.name));
+    try std.testing.expect(opt.owner == null and !opt.push and !opt.checksum);
+    for ([_]Str{ "hf://alice/toto", "hf://buckets/alice/toto/" }) |uri| {
+        const args = &.{ "push", "--no-cache", uri, "./out/.", "--checksum" };
+        var p = try Options.parse(a, args);
+        try std.testing.expectEqualStrings("alice", p.owner.?);
+        try std.testing.expectEqualStrings("toto", p.name);
+        try std.testing.expectEqualStrings("out", p.paths.resolve(p.name));
+        try std.testing.expect(p.push and !p.cache and p.checksum);
+    }
+    const bad: []const Str = &.{ "pull", "hf://alice/../bad" };
+    try std.testing.expectError(error.InvalidBucket, Options.parse(a, bad));
+    try std.testing.expectError(error.Usage, Options.parse(a, &.{ "pull", "--bad" }));
+    const old = &.{ "push", "toto", "hf://alice/out" };
+    try std.testing.expectError(error.InvalidPath, Options.parse(a, old));
+}
+
+test "path selection uses complete components" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const args = &.{ "pull", "toto", "dir/file", "file", "./dir/", "file", "--", "-x" };
+    var p = try Options.parse(arena.allocator(), args);
+    try std.testing.expectEqualStrings(".", p.paths.resolve(p.name));
+    try std.testing.expectEqual(3, p.paths.items.count());
+    try std.testing.expect(!p.paths.matches("dirs/file"));
+    try std.testing.expect(!p.paths.matches("file.ext"));
+    try std.testing.expect(p.paths.matches("dir/sub/file"));
+    try std.testing.expect(p.paths.matches("file"));
+    try std.testing.expect(p.paths.matches("-x"));
+    try p.paths.checkMatches();
+}

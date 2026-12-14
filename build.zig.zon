@@ -1,0 +1,19 @@
+.{
+    .name = .buckets,
+    .version = "0.0.0",
+    .fingerprint = 0x245cf6e0e8599990,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .xet = .{
+            .url = "git+https://github.com/angt/xet.zig#e8cd21c75c5d2aedbc0f853c0b6e2eb97ab5814f",
+            .hash = "xet-0.1.0-2xpSQ9xuFACHMpbIo7DeGEPASFcN_HO9mi6ZVqRaxCqS",
+        },
+    },
+    .paths = .{
+        "LICENSE",
+        "README.md",
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
