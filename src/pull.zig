@@ -195,8 +195,10 @@ const Target = struct {
         t.base = null;
         t.parent = parent;
         errdefer t.parent.close(io);
+        const replace = want.local_key != null;
         t.tmp = try t.parent.dir.createFileAtomic(io, Io.Dir.path.basename(want.path), .{
-            .replace = want.local_key != null,
+            .replace = replace,
+            .permissions = if (replace) Parent.private_file else .default_file,
         });
         t.writer = t.tmp.file.writer(io, &t.buffer);
     }
@@ -238,9 +240,9 @@ const Target = struct {
         if (want.file.mtime) |mtime|
             try t.tmp.file.setTimestamps(s.io, .{ .modify_timestamp = .{ .new = mtime } });
         if (want.local_key) |prev| {
-            const current = Index.key(want.path, try t.parent.stat(s.io, want.path));
-            if (!xet.hash.eql(prev, current)) return error.DestinationChanged;
-            try t.tmp.replace(s.io);
+            const stat = try t.parent.stat(s.io, want.path);
+            if (!xet.hash.eql(prev, Index.key(want.path, stat))) return error.DestinationChanged;
+            try Parent.replace(s.io, &t.tmp, stat);
         } else try t.tmp.link(s.io);
         if (s.save_index) {
             const key = Index.key(want.path, try t.parent.stat(s.io, want.path));

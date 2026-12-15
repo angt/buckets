@@ -2,6 +2,7 @@ const Index = @This();
 const std = @import("std");
 const Io = std.Io;
 const xet = @import("xet");
+const Parent = @import("Parent.zig");
 const Hash = xet.Hash;
 // On disk, a digest precedes a sequence of 64-byte records.
 const Record = extern struct { local: Hash, id: Hash };
@@ -65,11 +66,18 @@ pub fn save(index: *Index, io: Io) !void {
     const rows = std.mem.sliceAsBytes(index.records.items);
     const digest = xet.hash.data(rows);
     if (index.digest) |old| if (xet.hash.eql(old, digest)) return;
-    var tmp = try dir.createFileAtomic(io, &index.name, .{ .replace = true });
+    const previous = dir.statFile(io, &index.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    var tmp = try dir.createFileAtomic(io, &index.name, .{
+        .replace = true,
+        .permissions = if (previous != null) Parent.private_file else .default_file,
+    });
     defer tmp.deinit(io);
     try tmp.file.writeStreamingAll(io, &digest);
     try tmp.file.writeStreamingAll(io, rows);
-    try tmp.replace(io);
+    try Parent.replace(io, &tmp, previous);
 }
 
 test "index records keep the original pair of hashes on disk" {

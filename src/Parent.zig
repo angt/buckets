@@ -9,6 +9,18 @@ name: Str = "", // Empty for a borrowed directory.
 
 pub const OpenMode = enum { access, iterate, create };
 
+const has_mode = @hasDecl(Io.File.Permissions, "fromMode");
+pub const private_file: Io.File.Permissions = if (has_mode) .fromMode(0o600) else .default_file;
+
+pub fn replace(io: Io, tmp: *Io.File.Atomic, previous: ?Io.File.Stat) !void {
+    if (previous) |old| {
+        if (old.kind != .file) return error.UnsafeDestination;
+        // Restore only rwx after writing so the umask cannot strip bits on replacement.
+        if (has_mode) try tmp.file.setPermissions(io, .fromMode(old.permissions.toMode() & 0o777));
+    }
+    try tmp.replace(io);
+}
+
 pub fn openRoot(io: Io, path: Str, mode: OpenMode) !Io.Dir {
     const parent = try Parent.open(io, .cwd(), path, mode == .create);
     defer parent.close(io);
