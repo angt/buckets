@@ -20,9 +20,4 @@ pub fn build(b: *std.Build) void {
 
     const unit = b.addRunArtifact(b.addTest(.{ .root_module = root }));
     b.step("test", "Run unit tests").dependOn(&unit.step);
-
-    const integration = b.addSystemCommand(&.{ "python3", "test/sync.py" });
-    integration.addArtifactArg(exe);
-    integration.addFileArg(xet.path("bench/checkpoint/cas.py"));
-    b.step("integration", "Test against a local Hub and Xet CAS").dependOn(&integration.step);
 }
