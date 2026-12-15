@@ -172,7 +172,7 @@ const Download = struct {
         }
         if (single) |writer| try d.fetch(requests[0..count], writer);
 
-        // Validate the entire batch before making any of its temporary files visible.
+        // Check all sizes first. Commits are atomic per file, with no batch rollback.
         for (batch, targets) |want, *target| {
             try target.writer.interface.flush();
             if (target.writer.logicalPos() != want.file.size) return error.SizeMismatch;
