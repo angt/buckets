@@ -14,6 +14,7 @@ hub: *Hub,
 tree: Hub.Tree,
 buffer: []u8,
 index: *Index,
+load_index: bool,
 save_index: bool,
 dry: bool,
 cache: bool,
@@ -28,6 +29,18 @@ pub fn change(s: *Sync, path: Str, size: u64) void {
     if (s.dry) std.debug.print("  {f}\n", .{std.zig.fmtString(path)});
 }
 
+pub fn cached(s: *Sync, key: Hash) !?Hash {
+    if (s.load_index) {
+        s.load_index = false;
+        s.index.read(s.io, s.arena) catch |err| {
+            if (err == error.OutOfMemory or err == error.Canceled) return err;
+            std.log.warn("cannot read cache ({s})", .{@errorName(err)});
+            s.save_index = false;
+        };
+    }
+    return s.index.get(key);
+}
+
 pub fn remember(s: *Sync, key: Hash, id: Hash) !void {
     if (s.save_index) try s.index.remember(s.arena, key, id);
 }
@@ -38,9 +51,9 @@ pub fn skipByTime(s: *Sync, path: Str, local: Io.File.Stat, remote: *const Hub.F
     // The Hub stores modification times in milliseconds.
     if (@abs(local.mtime.nanoseconds - time.nanoseconds) >= std.time.ns_per_ms) return false;
     // A time match alone cannot establish the local content ID.
-    if (s.save_index and s.index.old.count() != 0) {
+    if (s.save_index and (s.load_index or s.index.old.count() != 0)) {
         const key = Index.key(path, local);
-        if (s.index.old.get(key)) |id| try s.remember(key, id);
+        if (try s.cached(key)) |id| try s.remember(key, id);
     }
     return true;
 }

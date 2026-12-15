@@ -31,7 +31,7 @@ fn inspect(s: *Sync, root: Io.Dir, parent: *Parent, want: *Want) !Action {
     const same_size = stat.size == want.file.size;
     const reuse = !s.dry and @min(stat.size, want.file.size) >= 256 << 10;
     if (!same_size and !reuse) return .download;
-    const id = s.index.old.get(key) orelse blk: {
+    const id = try s.cached(key) orelse blk: {
         const file = try parent.openFile(s.io, want.path);
         defer file.close(s.io);
         break :blk try s.hashFile(file, stat.size, null, .none);

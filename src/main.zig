@@ -123,11 +123,12 @@ fn token(init: std.process.Init) !?Str {
     return try std.fmt.allocPrint(arena, "Bearer {s}", .{value});
 }
 
-fn openIndex(init: std.process.Init, root: ?Io.Dir, opts: *const Options) Index {
+fn openIndex(init: std.process.Init, root: ?Io.Dir, opts: *const Options) !Index {
     if (!opts.cache or opts.dry) return .{};
     const dir = root orelse return .{};
     const home = init.environ_map.get("HOME") orelse return .{};
-    return Index.open(init.io, init.arena.allocator(), home, dir, !opts.checksum) catch |err| {
+    return Index.open(init.io, init.arena.allocator(), home, dir) catch |err| {
+        if (err == error.OutOfMemory or err == error.Canceled) return err;
         std.log.warn("cache unavailable ({s})", .{@errorName(err)});
         return .{};
     };
@@ -180,7 +181,7 @@ fn run(init: std.process.Init) !void {
     const tree = try listBucket(&hub, arena, id, &opts);
     if (root == null and !opts.dry) root = try Parent.openRoot(io, .cwd(), local, .create);
 
-    var index = openIndex(init, root, &opts);
+    var index = try openIndex(init, root, &opts);
     defer if (index.dir) |dir| dir.close(io);
     var sync: Sync = .{
         .io = io,
@@ -189,6 +190,7 @@ fn run(init: std.process.Init) !void {
         .tree = tree,
         .buffer = try arena.alloc(u8, 2 << 20),
         .index = &index,
+        .load_index = !opts.checksum and index.dir != null,
         .save_index = !partial and index.dir != null,
         .dry = opts.dry,
         .cache = opts.cache,

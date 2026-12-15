@@ -309,7 +309,7 @@ const Scan = struct {
             .key = key,
             .size = stat.size,
             .mtime = stat.mtime.toMilliseconds(),
-            .cached = s.index.old.get(key),
+            .cached = try s.cached(key),
             .remote = remote,
         });
         if (scan.batch.items.len == 4096) try scan.flush();
