@@ -69,15 +69,19 @@ fn lookup(p: *const Paths, path: Str) ?*Entry {
 }
 
 // Only relative selections keep their ancestors in the bucket key.
+pub fn covered(p: *const Paths, name: Str) !bool {
+    const dir = fs.dirname(name) orelse return false;
+    const parent = p.lookup(dir) orelse return false;
+    if (fs.isAbsolute(parent.local)) return error.PathConflict;
+    return true;
+}
+
 pub fn resolve(p: *Paths, bucket: Str) !Str {
     if (p.items.count() == 0) return p.root orelse bucket;
     var i = p.items.count();
     while (i != 0) {
         i -= 1;
-        const dir = fs.dirname(p.items.keys()[i]) orelse continue;
-        const parent = p.lookup(dir) orelse continue;
-        if (fs.isAbsolute(parent.local)) return error.PathConflict;
-        p.items.swapRemoveAt(i);
+        if (try p.covered(p.items.keys()[i])) p.items.swapRemoveAt(i);
     }
     return ".";
 }

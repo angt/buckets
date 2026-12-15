@@ -29,6 +29,9 @@ buckets pull toto-test backup/.    # Restore the bucket into ./backup/
 buckets pull hf://alice/models config.json weights
 ```
 
+Push accepts regular files and directories. It rejects explicitly named symlinks
+and special files and skips them when walking a directory.
+
 Push creates missing buckets as private. Both commands keep destination-only files.
 For files on both sides, the source wins even if the destination is newer.
 By default, matching sizes and modification times less than 1 ms apart count

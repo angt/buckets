@@ -45,13 +45,19 @@ pub fn sources(io: Io, arena: std.mem.Allocator, root: Io.Dir, paths: *const Pat
     const list = try arena.alloc(Source, paths.items.count());
     var parent = Parent{ .dir = root };
     defer parent.close(io);
-    for (paths.items.keys(), paths.items.values(), list) |name, entry, *item| {
+    var n: usize = 0;
+    for (paths.items.keys(), paths.items.values()) |name, entry| {
+        const covered = try paths.covered(name);
         const path = entry.local;
         errdefer std.log.err("cannot scan {f}", .{std.zig.fmtString(path)});
         try parent.select(io, root, path);
-        item.* = .{ .path = path, .stat = try parent.stat(io, path), .strip = path.len - name.len };
+        const stat = try parent.stat(io, path);
+        if (stat.kind != .file and stat.kind != .directory) return error.UnsupportedSource;
+        if (covered) continue;
+        list[n] = .{ .path = path, .stat = stat, .strip = path.len - name.len };
+        n += 1;
     }
-    return list;
+    return list[0..n];
 }
 
 fn readPart(io: Io, file: Io.File, offset: u64, size: u64, buffer: []u8) !Str {
@@ -344,7 +350,7 @@ pub fn run(s: *Sync, root: Io.Dir, selected: []const Source) !void {
             defer dir.close(s.io);
             try scan.walk(dir, item.path, item.strip);
         },
-        else => continue,
+        else => unreachable,
     };
     try scan.flush();
     try scan.upload.flush(s.hub, true);

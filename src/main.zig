@@ -154,8 +154,9 @@ fn run(init: std.process.Init) !void {
             return Io.File.stdout().writeStreamingAll(io, usage);
     }
     var opts = try Options.parse(io, arena, args);
-    const local = try opts.paths.resolve(opts.name);
     const partial = opts.paths.items.count() != 0;
+    // Push must check every explicit path before dropping redundant descendants.
+    const local = if (opts.push and partial) "." else try opts.paths.resolve(opts.name);
 
     const endpoint = init.environ_map.get("HF_ENDPOINT") orelse "https://huggingface.co";
     const origin = mem.trimEnd(u8, endpoint, "/");
@@ -209,6 +210,7 @@ pub fn main(init: std.process.Init) void {
             error.Usage => usage,
             error.TokenRequired => "Set HF_TOKEN or use hf auth login. " ++
                 "Use hf://owner/name for an anonymous pull.\n",
+            error.UnsupportedSource => "Push sources must be regular files or directories.\n",
             error.Unauthorized, error.Forbidden => "Access denied. " ++
                 "Check the bucket name and token permissions.\n",
             error.BucketNotFound => "Bucket not found. Check the owner and bucket name.\n",
