@@ -23,16 +23,16 @@ pub fn check(path: Str) !void {
     }
 }
 
-// A bucket key is always relative. Only the local source may start with "..".
+// After an explicit root, both commands take relative bucket paths.
 pub fn add(p: *Paths, io: Io, arena: mem.Allocator, arg: Str, push: bool) !void {
-    if (p.root != null) return error.Usage;
+    const allow_external = push and p.root == null;
     var parts = fs.componentIterator(arg);
     var base: ?Str = null;
     var tail: ?Str = if (parts.root() != null) arg else null;
     while (parts.next()) |part| {
         if (mem.eql(u8, part.name, ".")) continue;
         if (mem.eql(u8, part.name, "..")) {
-            if (!push or tail != null) return error.InvalidPath;
+            if (!allow_external or tail != null) return error.InvalidPath;
             if (p.cwd == null) p.cwd = try std.process.currentPathAlloc(io, arena);
             base = fs.dirname(base orelse p.cwd.?) orelse return error.InvalidPath;
         } else if (tail == null) tail = arg[parts.start_index..];
@@ -40,7 +40,7 @@ pub fn add(p: *Paths, io: Io, arena: mem.Allocator, arg: Str, push: bool) !void 
 
     var path = if (base) |dir| try fs.join(arena, &.{ dir, tail orelse "." }) else arg;
     const absolute = fs.isAbsolute(path);
-    if (absolute and !push) return error.InvalidPath;
+    if (absolute and !allow_external) return error.InvalidPath;
     path = mem.trimEnd(u8, path, if (absolute and fs.sep == '\\') "/\\" else "/");
     while (mem.cutPrefix(u8, path, "./")) |rest| path = rest;
     const contents = mem.eql(u8, fs.basename(path), ".");
@@ -51,7 +51,7 @@ pub fn add(p: *Paths, io: Io, arena: mem.Allocator, arg: Str, push: bool) !void 
     const name = if (absolute) fs.basename(local) else local;
     if (!mem.eql(u8, path, ".")) try check(name);
     if (contents) {
-        if (p.items.count() != 0) return error.Usage;
+        if (p.root != null or p.items.count() != 0) return error.Usage;
         p.root = local;
         return;
     }
@@ -76,14 +76,16 @@ pub fn covered(p: *const Paths, name: Str) !bool {
     return true;
 }
 
-pub fn resolve(p: *Paths, bucket: Str) !Str {
-    if (p.items.count() == 0) return p.root orelse bucket;
+pub fn resolve(p: *const Paths, bucket: Str) Str {
+    return p.root orelse if (p.items.count() == 0) bucket else ".";
+}
+
+pub fn prune(p: *Paths) !void {
     var i = p.items.count();
     while (i != 0) {
         i -= 1;
         if (try p.covered(p.items.keys()[i])) p.items.swapRemoveAt(i);
     }
-    return ".";
 }
 
 pub fn matches(p: *Paths, path: Str) bool {
@@ -127,5 +129,5 @@ test "leading parents select local push sources only" {
     try std.testing.expectError(error.InvalidPath, root.add(io, a, "../work/../file", true));
     try std.testing.expectError(error.InvalidPath, root.add(io, a, "../../..", true));
     try root.add(io, a, "..", true);
-    try std.testing.expectEqualStrings(fs.dirname(cwd).?, try root.resolve("bucket"));
+    try std.testing.expectEqualStrings(fs.dirname(cwd).?, root.resolve("bucket"));
 }

@@ -16,8 +16,8 @@ Set `HF_TOKEN` or run `hf auth login`. You can pull a public bucket
 without signing in by using `hf://owner/name`.
 
 ```text
-buckets push BUCKET [PATH...]
-buckets pull BUCKET [PATH...]
+buckets push BUCKET [DIR/.] [PATH...]
+buckets pull BUCKET [DIR/.] [PATH...]
 ```
 
 ```sh
@@ -27,6 +27,15 @@ buckets push toto tata             # Keep the tata/ directory inside toto
 buckets push toto-test toto/.      # Upload the contents of toto/ to the bucket root
 buckets pull toto-test backup/.    # Restore the bucket into ./backup/
 buckets pull hf://alice/models config.json weights
+```
+
+Start with `.` or `DIR/.` to set the local root for either command. Omit
+the paths to sync the whole directory, or select paths relative to that root.
+For example, both commands below map `backup/weights/` to `weights/` in the bucket.
+
+```sh
+buckets push toto backup/. config.json weights
+buckets pull toto backup/. config.json weights
 ```
 
 Push accepts regular files and directories. It rejects explicitly named symlinks

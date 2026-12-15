@@ -346,7 +346,7 @@ pub fn run(s: *Sync, root: Io.Dir, selected: []const Source) !void {
     for (selected) |item| switch (item.stat.kind) {
         .file => try scan.add(item.path, item.stat, item.strip),
         .directory => {
-            const dir = try Parent.openRoot(s.io, item.path, .iterate);
+            const dir = try Parent.openRoot(s.io, root, item.path, .iterate);
             defer dir.close(s.io);
             try scan.walk(dir, item.path, item.strip);
         },

@@ -21,8 +21,8 @@ pub fn replace(io: Io, tmp: *Io.File.Atomic, previous: ?Io.File.Stat) !void {
     try tmp.replace(io);
 }
 
-pub fn openRoot(io: Io, path: Str, mode: OpenMode) !Io.Dir {
-    const parent = try Parent.open(io, .cwd(), path, mode == .create);
+pub fn openRoot(io: Io, root: Io.Dir, path: Str, mode: OpenMode) !Io.Dir {
+    const parent = try Parent.open(io, root, path, mode == .create);
     defer parent.close(io);
     return openDir(io, parent.dir, Io.Dir.path.basename(path), mode);
 }

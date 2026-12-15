@@ -18,19 +18,19 @@ else
 
 const usage =
     \\Usage
-    \\  buckets push BUCKET [PATH...]
-    \\  buckets pull BUCKET [PATH...]
+    \\  buckets push BUCKET [DIR/.] [PATH...]
+    \\  buckets pull BUCKET [DIR/.] [PATH...]
     \\
     \\BUCKET is NAME on your account or hf://OWNER/NAME.
-    \\With no paths, sync ./NAME with the bucket root.
-    \\Relative paths below the current directory keep their structure.
-    \\On push, absolute paths and ../ paths use just the file or directory name.
-    \\Use . or DIR/. alone to sync the contents with the bucket root.
-    \\On push, .. alone syncs the contents of the parent directory.
+    \\With no arguments after BUCKET, sync ./NAME with the bucket root.
+    \\Use . or DIR/. first to choose the local root. Paths after it are relative
+    \\to that root and keep their structure in the bucket.
+    \\Without a root, paths are relative to the current directory.
+    \\On push, absolute and ../ sources use their basename. .. selects the parent.
     \\
     \\  buckets push toto-test toto/.
-    \\  buckets push toto models config.json
-    \\  buckets pull toto models config.json
+    \\  buckets push toto backup/. models config.json
+    \\  buckets pull toto backup/. models config.json
     \\
     \\Push creates missing buckets privately. Sync keeps destination-only files.
     \\A different size or an mtime gap of at least 1 ms updates even a newer destination.
@@ -88,6 +88,8 @@ const Options = struct {
             } else return error.Usage;
         }
         if (opts.name.len == 0) return error.Usage;
+        // Push checks every explicit source before dropping redundant descendants.
+        if (!is_push) try opts.paths.prune();
         return opts;
     }
 };
@@ -155,8 +157,7 @@ fn run(init: std.process.Init) !void {
     }
     var opts = try Options.parse(io, arena, args);
     const partial = opts.paths.items.count() != 0;
-    // Push must check every explicit path before dropping redundant descendants.
-    const local = if (opts.push and partial) "." else try opts.paths.resolve(opts.name);
+    const local = opts.paths.resolve(opts.name);
 
     const endpoint = init.environ_map.get("HF_ENDPOINT") orelse "https://huggingface.co";
     const origin = mem.trimEnd(u8, endpoint, "/");
@@ -171,13 +172,13 @@ fn run(init: std.process.Init) !void {
     if (opts.push and hub.bearer == null) return error.TokenRequired;
 
     const mode: Parent.OpenMode = if (opts.push and !partial) .iterate else .access;
-    var root: ?Io.Dir = Parent.openRoot(io, local, mode) catch |err|
+    var root: ?Io.Dir = Parent.openRoot(io, .cwd(), local, mode) catch |err|
         if (!opts.push and err == error.FileNotFound) null else return err;
     defer if (root) |dir| dir.close(io);
     const sources = if (opts.push) try push.sources(io, arena, root.?, &opts.paths) else &.{};
     const id = try hub.select(arena, opts.owner, opts.name);
     const tree = try listBucket(&hub, arena, id, &opts);
-    if (root == null and !opts.dry) root = try Parent.openRoot(io, local, .create);
+    if (root == null and !opts.dry) root = try Parent.openRoot(io, .cwd(), local, .create);
 
     var index = openIndex(init, root, &opts);
     defer if (index.dir) |dir| dir.close(io);
@@ -231,15 +232,15 @@ test {
 
 test "bucket first and explicit root" {
     const a = std.testing.allocator;
-    var opt = try Options.parse(std.testing.io, a, &.{ "pull", "toto" });
-    try std.testing.expectEqualStrings("toto", try opt.paths.resolve(opt.name));
+    const opt = try Options.parse(std.testing.io, a, &.{ "pull", "toto" });
+    try std.testing.expectEqualStrings("toto", opt.paths.resolve(opt.name));
     try std.testing.expect(opt.owner == null and !opt.push and !opt.checksum);
     for ([_]Str{ "hf://alice/toto", "hf://buckets/alice/toto/" }) |uri| {
         const args = &.{ "push", "--no-cache", uri, "./out/.", "--checksum" };
-        var p = try Options.parse(std.testing.io, a, args);
+        const p = try Options.parse(std.testing.io, a, args);
         try std.testing.expectEqualStrings("alice", p.owner.?);
         try std.testing.expectEqualStrings("toto", p.name);
-        try std.testing.expectEqualStrings("out", try p.paths.resolve(p.name));
+        try std.testing.expectEqualStrings("out", p.paths.resolve(p.name));
         try std.testing.expect(p.push and !p.cache and p.checksum);
     }
     const bad: []const Str = &.{ "pull", "hf://alice/../bad" };
@@ -249,12 +250,27 @@ test "bucket first and explicit root" {
     try std.testing.expectError(error.InvalidPath, Options.parse(std.testing.io, a, old));
 }
 
+test "push and pull select paths relative to one leading root" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    for ([_]Str{ "push", "pull" }) |cmd| {
+        const p = try Options.parse(io, a, &.{ cmd, "toto", "out/.", "dir/file" });
+        try std.testing.expectEqualStrings("out", p.paths.resolve(p.name));
+        try std.testing.expectEqualStrings("dir/file", p.paths.items.get("dir/file").?.local);
+        try std.testing.expectError(error.Usage, Options.parse(io, a, &.{ cmd, "toto", "out/.", "other/." }));
+        try std.testing.expectError(error.Usage, Options.parse(io, a, &.{ cmd, "toto", "file", "out/." }));
+        try std.testing.expectError(error.InvalidPath, Options.parse(io, a, &.{ cmd, "toto", "out/.", "../file" }));
+    }
+}
+
 test "path selection uses complete components" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const args = &.{ "pull", "toto", "dir/file", "file", "./dir/", "file", "--", "-x" };
     var p = try Options.parse(std.testing.io, arena.allocator(), args);
-    try std.testing.expectEqualStrings(".", try p.paths.resolve(p.name));
+    try std.testing.expectEqualStrings(".", p.paths.resolve(p.name));
     try std.testing.expectEqual(3, p.paths.items.count());
     try std.testing.expect(!p.paths.matches("dirs/file"));
     try std.testing.expect(!p.paths.matches("file.ext"));
