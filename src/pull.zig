@@ -197,7 +197,6 @@ const Target = struct {
         errdefer t.parent.close(io);
         t.tmp = try t.parent.dir.createFileAtomic(io, Io.Dir.path.basename(want.path), .{
             .replace = want.local_key != null,
-            .permissions = .fromMode(0o600),
         });
         t.writer = t.tmp.file.writer(io, &t.buffer);
     }

@@ -17,7 +17,6 @@ pub fn open(io: Io, arena: std.mem.Allocator, home: []const u8, root: Io.Dir, lo
     const path = buf[0..try root.realPath(io, &buf)];
     const base = try Io.Dir.path.join(arena, &.{ home, ".buckets", "cache" });
     const dir = try Io.Dir.cwd().createDirPathOpen(io, base, .{
-        .permissions = .fromMode(0o700),
         .open_options = .{ .follow_symlinks = false },
     });
     errdefer dir.close(io);
@@ -66,10 +65,7 @@ pub fn save(index: *Index, io: Io) !void {
     const rows = std.mem.sliceAsBytes(index.records.items);
     const digest = xet.hash.data(rows);
     if (index.digest) |old| if (xet.hash.eql(old, digest)) return;
-    var tmp = try dir.createFileAtomic(io, &index.name, .{
-        .replace = true,
-        .permissions = .fromMode(0o600),
-    });
+    var tmp = try dir.createFileAtomic(io, &index.name, .{ .replace = true });
     defer tmp.deinit(io);
     try tmp.file.writeStreamingAll(io, &digest);
     try tmp.file.writeStreamingAll(io, rows);

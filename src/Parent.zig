@@ -19,7 +19,7 @@ fn openDir(io: Io, dir: Io.Dir, name: Str, mode: OpenMode) !Io.Dir {
     const opts: Io.Dir.OpenOptions = .{ .iterate = mode == .iterate, .follow_symlinks = false };
     return dir.openDir(io, name, opts) catch |err| {
         if (mode != .create or err != error.FileNotFound) return err;
-        dir.createDir(io, name, .fromMode(0o700)) catch |e| {
+        dir.createDir(io, name, .default_dir) catch |e| {
             if (e != error.PathAlreadyExists) return e;
         };
         return dir.openDir(io, name, opts);
