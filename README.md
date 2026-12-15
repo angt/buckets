@@ -29,13 +29,14 @@ buckets pull toto-test backup/.    # Restore the bucket into ./backup/
 buckets pull hf://alice/models config.json weights
 ```
 
-Start with `.` or `DIR/.` to set the local root for either command. Omit
-the paths to sync the whole directory, or select paths relative to that root.
-For example, both commands below map `backup/weights/` to `weights/` in the bucket.
+Start with `.` or `DIR/.` to set the local root for either command.
+`DIR` can be absolute or start with `../`. Omit the paths to sync the whole
+directory, or select paths relative to that root.
+For example, both commands below map `../backup/weights/` to `weights/` in the bucket.
 
 ```sh
-buckets push toto backup/. config.json weights
-buckets pull toto backup/. config.json weights
+buckets push toto ../backup/. config.json weights
+buckets pull toto ../backup/. config.json weights
 ```
 
 Push accepts regular files and directories. It rejects explicitly named symlinks

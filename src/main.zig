@@ -23,8 +23,8 @@ const usage =
     \\
     \\BUCKET is NAME on your account or hf://OWNER/NAME.
     \\With no arguments after BUCKET, sync ./NAME with the bucket root.
-    \\Use . or DIR/. first to choose the local root. Paths after it are relative
-    \\to that root and keep their structure in the bucket.
+    \\Use . or DIR/. first to choose the local root. DIR can be absolute or
+    \\start with ../. All following paths are relative to that root.
     \\Without a root, paths are relative to the current directory.
     \\On push, absolute and ../ sources use their basename. .. selects the parent.
     \\

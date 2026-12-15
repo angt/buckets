@@ -25,7 +25,7 @@ pub fn check(path: Str) !void {
 
 // After an explicit root, both commands take relative bucket paths.
 pub fn add(p: *Paths, io: Io, arena: mem.Allocator, arg: Str, push: bool) !void {
-    const allow_external = push and p.root == null;
+    const allow_external = p.root == null and (push or mem.eql(u8, fs.basename(arg), "."));
     var parts = fs.componentIterator(arg);
     var base: ?Str = null;
     var tail: ?Str = if (parts.root() != null) arg else null;
@@ -111,7 +111,7 @@ test "bucket keys are relative, unambiguous UTF-8 paths" {
     try check("é/.hidden/hello world");
 }
 
-test "leading parents select local push sources only" {
+test "leading parents select local roots and push sources" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -130,4 +130,13 @@ test "leading parents select local push sources only" {
     try std.testing.expectError(error.InvalidPath, root.add(io, a, "../../..", true));
     try root.add(io, a, "..", true);
     try std.testing.expectEqualStrings(fs.dirname(cwd).?, root.resolve("bucket"));
+
+    const backup = try fs.join(a, &.{ fs.dirname(cwd).?, "backup" });
+    for ([_]Str{ "../backup/.", try fs.join(a, &.{ backup, "." }) }) |arg| {
+        var pull: Paths = .{ .cwd = cwd };
+        try pull.add(io, a, arg, false);
+        try pull.add(io, a, "config.json", false);
+        try std.testing.expectEqualStrings(backup, pull.resolve("bucket"));
+        try std.testing.expectError(error.InvalidPath, pull.add(io, a, backup, false));
+    }
 }
