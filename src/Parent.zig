@@ -29,13 +29,8 @@ pub fn openRoot(io: Io, path: Str, mode: OpenMode) !Io.Dir {
 
 fn openDir(io: Io, dir: Io.Dir, name: Str, mode: OpenMode) !Io.Dir {
     const opts: Io.Dir.OpenOptions = .{ .iterate = mode == .iterate, .follow_symlinks = false };
-    return dir.openDir(io, name, opts) catch |err| {
-        if (mode != .create or err != error.FileNotFound) return err;
-        dir.createDir(io, name, .default_dir) catch |e| {
-            if (e != error.PathAlreadyExists) return e;
-        };
-        return dir.openDir(io, name, opts);
-    };
+    if (mode == .create) return dir.createDirPathOpen(io, name, .{ .open_options = opts });
+    return dir.openDir(io, name, opts);
 }
 
 // Adjacent paths often share a parent after shell expansion or batch sorting.

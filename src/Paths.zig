@@ -13,7 +13,7 @@ items: std.StringArrayHashMapUnmanaged(Entry) = .empty,
 const Entry = struct { local: Str, found: bool = false };
 
 pub fn check(path: Str) !void {
-    if (fs.componentIterator(path).root() != null) return error.InvalidPath;
+    if (fs.parsePath(path).root.len != 0) return error.InvalidPath;
     if (!std.unicode.utf8ValidateSlice(path) or mem.findAny(u8, path, "\\\x00") != null)
         return error.InvalidPath;
     var parts = mem.splitScalar(u8, path, '/');
@@ -23,37 +23,32 @@ pub fn check(path: Str) !void {
     }
 }
 
-// Expand only leading parents. Leave named components for the no-follow walk.
-fn pushPath(p: *Paths, io: Io, arena: mem.Allocator, arg: Str) !Str {
+// A bucket key is always relative. Only the local source may start with "..".
+pub fn add(p: *Paths, io: Io, arena: mem.Allocator, arg: Str, push: bool) !void {
+    if (p.root != null) return error.Usage;
     var parts = fs.componentIterator(arg);
     var base: ?Str = null;
     var tail: ?Str = if (parts.root() != null) arg else null;
     while (parts.next()) |part| {
         if (mem.eql(u8, part.name, ".")) continue;
         if (mem.eql(u8, part.name, "..")) {
-            if (tail != null) return error.InvalidPath;
+            if (!push or tail != null) return error.InvalidPath;
             if (p.cwd == null) p.cwd = try std.process.currentPathAlloc(io, arena);
             base = fs.dirname(base orelse p.cwd.?) orelse return error.InvalidPath;
-        } else if (tail == null) tail = arg[part.path.len - part.name.len ..];
+        } else if (tail == null) tail = arg[parts.start_index..];
     }
-    const dir = base orelse return arg;
-    return fs.join(arena, &.{ dir, tail orelse "." });
-}
 
-pub fn add(p: *Paths, io: Io, arena: mem.Allocator, input: Str, push: bool) !void {
-    if (p.root != null) return error.Usage;
-    const arg = if (push) try p.pushPath(io, arena, input) else input;
-    const absolute = fs.isAbsolute(arg);
+    var path = if (base) |dir| try fs.join(arena, &.{ dir, tail orelse "." }) else arg;
+    const absolute = fs.isAbsolute(path);
     if (absolute and !push) return error.InvalidPath;
-
-    var path = mem.trimEnd(u8, arg, "/");
+    path = mem.trimEnd(u8, path, if (absolute and fs.sep == '\\') "/\\" else "/");
     while (mem.cutPrefix(u8, path, "./")) |rest| path = rest;
-    var parts = fs.componentIterator(path);
-    const last = parts.last() orelse return error.InvalidPath;
-    const contents = mem.eql(u8, last.name, ".");
-    const source = if (contents) parts.previous() orelse last else last;
-    const local = if (absolute) source.path else mem.cutSuffix(u8, path, "/.") orelse path;
-    const name = if (absolute) source.name else local;
+    const contents = mem.eql(u8, fs.basename(path), ".");
+    const local = if (contents and absolute)
+        fs.dirname(path) orelse return error.InvalidPath
+    else
+        mem.cutSuffix(u8, path, "/.") orelse path;
+    const name = if (absolute) fs.basename(local) else local;
     if (!mem.eql(u8, path, ".")) try check(name);
     if (contents) {
         if (p.items.count() != 0) return error.Usage;

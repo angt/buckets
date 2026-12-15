@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const fs = Io.Dir.path;
 const xet = @import("xet");
 const Hub = @import("Hub.zig");
 const Paths = @import("Paths.zig");
@@ -314,22 +315,17 @@ const Scan = struct {
         defer walker.deinit();
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(gpa);
-        if (prefix.len != 0) {
-            try buf.appendSlice(gpa, prefix);
-            try buf.append(gpa, '/');
-        }
-        const start = buf.items.len;
         while (try walker.next(io)) |entry| {
             if (entry.kind != .file and entry.kind != .unknown) continue;
             var path: Str = entry.path;
-            if (start != 0 or Io.Dir.path.sep != '/') {
-                buf.shrinkRetainingCapacity(start);
-                try buf.appendSlice(gpa, path);
-                if (Io.Dir.path.sep != '/') std.mem.replaceScalar(u8, buf.items[start..], Io.Dir.path.sep, '/');
+            if (prefix.len != 0 or fs.sep != '/') {
+                buf.clearRetainingCapacity();
+                try buf.print(gpa, "{f}", .{fs.fmtJoin(&.{ prefix, entry.path })});
+                if (fs.sep != '/') std.mem.replaceScalar(u8, buf.items[prefix.len..], fs.sep, '/');
                 path = buf.items;
             }
             errdefer std.log.err("cannot scan {f}", .{std.zig.fmtString(path)});
-            try Paths.check(path[start..]);
+            try Paths.check(path[path.len - entry.path.len ..]);
             const stat = try entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false });
             if (stat.kind != .file) return error.FileChanged;
             try scan.add(path, stat, strip);
