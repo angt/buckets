@@ -33,6 +33,7 @@ const usage =
     \\  buckets pull toto models config.json
     \\
     \\Push creates missing buckets privately. Sync keeps destination-only files.
+    \\A different size or an mtime gap of at least 1 ms updates even a newer destination.
     \\  --checksum  Compare contents even when size and time match
     \\  --dry-run   Show changes without writing
     \\  --no-cache  Ignore the file index and Xet caches

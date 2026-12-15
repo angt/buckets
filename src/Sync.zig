@@ -32,22 +32,11 @@ pub fn remember(s: *Sync, key: Hash, id: Hash) !void {
     if (s.save_index) try s.index.remember(s.arena, key, id);
 }
 
-const Direction = enum { push, pull };
-
-pub fn skipByTime(
-    s: *Sync,
-    path: Str,
-    local: Io.File.Stat,
-    remote: *const Hub.File,
-    direction: Direction,
-) !bool {
+pub fn skipByTime(s: *Sync, path: Str, local: Io.File.Stat, remote: *const Hub.File) !bool {
     if (s.checksum or local.size != remote.size) return false;
     const time = remote.mtime orelse return false;
-    const source, const dest = switch (direction) {
-        .push => .{ local.mtime, time },
-        .pull => .{ time, local.mtime },
-    };
-    if (source.nanoseconds - dest.nanoseconds > std.time.ns_per_s) return false;
+    // The Hub stores modification times in milliseconds.
+    if (@abs(local.mtime.nanoseconds - time.nanoseconds) >= std.time.ns_per_ms) return false;
     // A time match alone cannot establish the local content ID.
     if (s.save_index and s.index.old.count() != 0) {
         const key = Index.key(path, local);

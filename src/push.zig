@@ -290,7 +290,7 @@ const Scan = struct {
         const s = scan.sync;
         const remote = s.tree.getPtr(path[strip..]);
         if (remote) |old| {
-            if (try s.skipByTime(path, stat, old, .push)) {
+            if (try s.skipByTime(path, stat, old)) {
                 s.same += 1;
                 return;
             }

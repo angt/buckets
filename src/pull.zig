@@ -24,7 +24,7 @@ fn inspect(s: *Sync, root: Io.Dir, parent: *Parent, want: *Want) !Action {
     try parent.select(s.io, root, want.path);
     const stat = try parent.stat(s.io, want.path);
     if (stat.kind != .file) return error.UnsafeDestination;
-    if (try s.skipByTime(want.path, stat, want.file, .pull)) return .skip;
+    if (try s.skipByTime(want.path, stat, want.file)) return .skip;
 
     const key = Index.key(want.path, stat);
     want.local_key = key;

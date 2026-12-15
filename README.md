@@ -30,6 +30,9 @@ buckets pull hf://alice/models config.json weights
 ```
 
 Push creates missing buckets as private. Both commands keep destination-only files.
+For files on both sides, the source wins even if the destination is newer.
+By default, matching sizes and modification times less than 1 ms apart count
+as unchanged. Use `--checksum` if different contents can share those values.
 
 - `--dry-run` previews changes.
 - `--checksum` compares file contents instead of size and modification time.
