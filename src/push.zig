@@ -64,7 +64,7 @@ const Prefix = struct {
     tail: Str,
     len: usize,
 
-    fn hash(io: Io, arena: std.mem.Allocator, data: Str, final: bool) !Prefix {
+    fn hash(io: Io, arena: std.mem.Allocator, data: Str, final: bool) anyerror!Prefix {
         var chunker: xet.chunker.Chunker = .init();
         defer chunker.deinit(gpa);
         var it: xet.chunker.Iterator = .{ .io = io, .input = data, .final = final };
@@ -77,10 +77,12 @@ const Prefix = struct {
         return .{ .chunks = chunks.items, .tail = data[used..], .len = data.len };
     }
 
-    fn upload(prefix: Prefix, scan: *Scan, parent: Parent, item: Pending, buffer: []u8) !Hash {
+    fn upload(prefix: Prefix, scan: *Scan, parent: Parent, item: Pending, fallback: ?Hash) !Hash {
         const s = scan.sync;
         const io = s.io;
         const session = try scan.upload.getSession(s, item.size);
+        session.fallback_chunk = fallback;
+        defer session.fallback_chunk = null;
         if (prefix.len == item.size) {
             try item.check(try parent.stat(io, item.path));
             return (try session.addChunks(prefix.chunks)).file_hash;
@@ -95,11 +97,11 @@ const Prefix = struct {
         defer dest.deinit();
         try dest.publisher.writePrepared(prefix.chunks);
         try dest.write(prefix.tail);
-        // Keep the large read size once Xet has allocated its streaming buffer.
-        const space = if (session.read_buffer.len > buffer.len) session.read_buffer else buffer;
+        // Keep the remaining prefixes intact while streaming this file.
+        if (session.read_buffer.len == 0) session.read_buffer = try gpa.alloc(u8, 8 << 20);
         var offset: u64 = prefix.len;
         while (offset < item.size) {
-            const part = try readPart(io, file, offset, item.size, space);
+            const part = try readPart(io, file, offset, item.size, session.read_buffer);
             offset += part.len;
             if (offset == item.size) try dest.publisher.writeLast(part) else try dest.write(part);
         }
@@ -136,10 +138,8 @@ const Scan = struct {
         while (items.len != 0) {
             const n = scan.probeCount(items);
             if (n > 1) {
-                // Keep the borrowed prefixes separate from the streaming scratch.
-                const space = s.buffer[0 .. n * prefix_size];
-                const prefixes = try scan.prepare(&parent, items[0..n], space, null);
-                try scan.send(&parent, items[0..n], prefixes, s.buffer[space.len..]);
+                const prefixes = try scan.prepare(&parent, items[0..n], s.buffer, null);
+                try scan.send(&parent, items[0..n], prefixes);
                 items = items[n..];
                 continue;
             }
@@ -152,12 +152,19 @@ const Scan = struct {
 
     // Leave cached files, comparisons and indexed updates on their usual paths.
     fn probeCount(scan: *Scan, items: []const Pending) usize {
-        if (items.len < 2 or items[0].size < probe_min or !scan.upload.lookAhead()) return 0;
-        const limit = @min(items.len, window, scan.sync.buffer.len / (2 * prefix_size));
+        const s = scan.sync;
+        if (s.dry or items.len < 2 or items[0].size < probe_min) return 0;
+        // Prepare whole files together when they fit. Read just the heads
+        // for initial shard discovery or to overlap slow network probes.
+        const probe = scan.upload.session == null or scan.upload.lookAhead();
         var count: usize = 0;
-        for (items[0..limit]) |item| {
+        var left = s.buffer.len;
+        for (items[0..@min(items.len, window)]) |item| {
             if (item.size < probe_min or item.cached != null or item.remote != null or
                 scan.upload.sizes.contains(item.size)) break;
+            const size = if (probe) prefix_size else item.size;
+            if (size > left) break;
+            left -= @intCast(size);
             count += 1;
         }
         return count;
@@ -180,7 +187,7 @@ const Scan = struct {
         const work = scan.prepare(parent, scan.batch.items, buffer, &ready);
         try task.await(s.io);
         const prefixes = try work;
-        try scan.send(parent, scan.batch.items[0..prefixes.len], prefixes, buffer);
+        try scan.send(parent, scan.batch.items[0..prefixes.len], prefixes);
         return prefixes.len;
     }
 
@@ -189,7 +196,6 @@ const Scan = struct {
         parent: *Parent,
         items: []const Pending,
         prefixes: []const Prefix,
-        buffer: []u8,
     ) !void {
         const s = scan.sync;
         var next: usize = 0;
@@ -204,7 +210,10 @@ const Scan = struct {
                 try scan.record(item, id, false);
                 continue;
             };
-            const id = try prefix.upload(scan, parent.*, item, buffer);
+            const last = prefixes[prefixes.len - 1];
+            const fallback = if (i == 0 and items.len > 1 and items[items.len - 1].size >= probe_min and
+                last.chunks.len != 0) last.chunks[0].hash else null;
+            const id = try prefix.upload(scan, parent.*, item, fallback);
             try scan.upload.known.put(gpa, id, {});
             try scan.record(item, id, false);
         }
@@ -219,7 +228,12 @@ const Scan = struct {
     ) ![]const Prefix {
         const s = scan.sync;
         const arena = scan.scratch.allocator();
-        const limit = if (ready == null) prefix_size else buffer.len;
+        const limit = if (ready == null) buffer.len / items.len else buffer.len;
+        var jobs: [window]Io.Future(anyerror!Prefix) = undefined;
+        var active: usize = 0;
+        errdefer for (jobs[0..active]) |*job| {
+            _ = job.cancel(s.io) catch {};
+        };
         var space = buffer;
         var prefixes: std.ArrayList(Prefix) = .empty;
         for (items) |item| {
@@ -232,8 +246,18 @@ const Scan = struct {
             const dest = space[0..@min(limit, space.len)];
             const data = try readPart(s.io, file, 0, item.size, dest);
             try item.check(try file.stat(s.io));
-            try prefixes.append(arena, try Prefix.hash(s.io, arena, data, data.len == item.size));
+            if (ready == null) {
+                jobs[active] = s.io.async(Prefix.hash, .{ s.io, arena, data, data.len == item.size });
+                active += 1;
+            } else try prefixes.append(arena, try Prefix.hash(s.io, arena, data, data.len == item.size));
             space = space[data.len..];
+        }
+        if (active > 0) {
+            try prefixes.resize(arena, active);
+            while (active > 0) {
+                active -= 1;
+                prefixes.items[active] = try jobs[active].await(s.io);
+            }
         }
         return prefixes.items;
     }
@@ -406,7 +430,7 @@ const Upload = struct {
     }
 
     // A hit may cover the whole batch. Wait for two slow misses before
-    // spending extra connections and prefix reads on the next files.
+    // spending extra connections on parallel probes.
     fn lookAhead(u: *Upload) bool {
         if (u.session) |*session| return session.probeWait().toMilliseconds() >= 2;
         return false;
