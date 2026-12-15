@@ -426,7 +426,7 @@ const Upload = struct {
 
     fn getSession(u: *Upload, s: *Sync, size: u64) !*xet.Client.UploadSession {
         const session = try u.openSession(s);
-        session.first_chunk_probe = if (size < probe_min) .per_session else .per_file;
+        session.first_chunk_probe = if (size < probe_min) .adaptive else .per_file;
         return session;
     }
 
