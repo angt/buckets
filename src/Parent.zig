@@ -51,9 +51,10 @@ pub fn open(io: Io, root: Io.Dir, path: Str, create: bool) !Parent {
     var p: Parent = .{ .dir = root };
     errdefer p.close(io);
     const name = Io.Dir.path.dirname(path) orelse return p;
-    var parts = std.mem.splitScalar(u8, name, '/');
+    var parts = Io.Dir.path.componentIterator(name);
+    if (parts.root()) |base| p = .{ .dir = try openDir(io, root, base, .access), .name = name };
     while (parts.next()) |part| {
-        const next = try openDir(io, p.dir, part, if (create) .create else .access);
+        const next = try openDir(io, p.dir, part.name, if (create) .create else .access);
         p.close(io);
         p = .{ .dir = next, .name = name };
     }

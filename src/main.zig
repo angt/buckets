@@ -23,8 +23,10 @@ const usage =
     \\
     \\BUCKET is NAME on your account or hf://OWNER/NAME.
     \\With no paths, sync ./NAME with the bucket root.
-    \\Files and directories keep their paths relative to the current directory.
+    \\Relative paths below the current directory keep their structure.
+    \\On push, absolute paths and ../ paths use just the file or directory name.
     \\Use . or DIR/. alone to sync the contents with the bucket root.
+    \\On push, .. alone syncs the contents of the parent directory.
     \\
     \\  buckets push toto-test toto/.
     \\  buckets push toto models config.json
@@ -63,7 +65,7 @@ const Options = struct {
         if (!Hub.validName(o.name)) return error.InvalidBucket;
     }
 
-    fn parse(arena: mem.Allocator, args: []const Str) !Options {
+    fn parse(io: Io, arena: mem.Allocator, args: []const Str) !Options {
         if (args.len == 0) return error.Usage;
         const is_push = mem.eql(u8, args[0], "push");
         if (!is_push and !mem.eql(u8, args[0], "pull")) return error.Usage;
@@ -73,7 +75,7 @@ const Options = struct {
             if (literal or !mem.startsWith(u8, arg, "-")) {
                 if (opts.name.len == 0) {
                     try opts.parseBucket(arg);
-                } else try opts.paths.add(arena, arg);
+                } else try opts.paths.add(io, arena, arg, is_push);
             } else if (mem.eql(u8, arg, "--")) {
                 literal = true;
             } else if (mem.eql(u8, arg, "--no-cache")) {
@@ -150,7 +152,7 @@ fn run(init: std.process.Init) !void {
         if (mem.eql(u8, arg, "--help") or mem.eql(u8, arg, "-h"))
             return Io.File.stdout().writeStreamingAll(io, usage);
     }
-    var opts = try Options.parse(arena, args);
+    var opts = try Options.parse(io, arena, args);
     const local = opts.paths.resolve(opts.name);
     const paths = opts.paths.items.keys();
     const partial = paths.len != 0;
@@ -227,29 +229,29 @@ test {
 
 test "bucket first and explicit root" {
     const a = std.testing.allocator;
-    var opt = try Options.parse(a, &.{ "pull", "toto" });
+    var opt = try Options.parse(std.testing.io, a, &.{ "pull", "toto" });
     try std.testing.expectEqualStrings("toto", opt.paths.resolve(opt.name));
     try std.testing.expect(opt.owner == null and !opt.push and !opt.checksum);
     for ([_]Str{ "hf://alice/toto", "hf://buckets/alice/toto/" }) |uri| {
         const args = &.{ "push", "--no-cache", uri, "./out/.", "--checksum" };
-        var p = try Options.parse(a, args);
+        var p = try Options.parse(std.testing.io, a, args);
         try std.testing.expectEqualStrings("alice", p.owner.?);
         try std.testing.expectEqualStrings("toto", p.name);
         try std.testing.expectEqualStrings("out", p.paths.resolve(p.name));
         try std.testing.expect(p.push and !p.cache and p.checksum);
     }
     const bad: []const Str = &.{ "pull", "hf://alice/../bad" };
-    try std.testing.expectError(error.InvalidBucket, Options.parse(a, bad));
-    try std.testing.expectError(error.Usage, Options.parse(a, &.{ "pull", "--bad" }));
+    try std.testing.expectError(error.InvalidBucket, Options.parse(std.testing.io, a, bad));
+    try std.testing.expectError(error.Usage, Options.parse(std.testing.io, a, &.{ "pull", "--bad" }));
     const old = &.{ "push", "toto", "hf://alice/out" };
-    try std.testing.expectError(error.InvalidPath, Options.parse(a, old));
+    try std.testing.expectError(error.InvalidPath, Options.parse(std.testing.io, a, old));
 }
 
 test "path selection uses complete components" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const args = &.{ "pull", "toto", "dir/file", "file", "./dir/", "file", "--", "-x" };
-    var p = try Options.parse(arena.allocator(), args);
+    var p = try Options.parse(std.testing.io, arena.allocator(), args);
     try std.testing.expectEqualStrings(".", p.paths.resolve(p.name));
     try std.testing.expectEqual(3, p.paths.items.count());
     try std.testing.expect(!p.paths.matches("dirs/file"));
@@ -258,4 +260,25 @@ test "path selection uses complete components" {
     try std.testing.expect(p.paths.matches("file"));
     try std.testing.expect(p.paths.matches("-x"));
     try p.paths.checkMatches();
+}
+
+test "absolute push sources use their basename" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "abc" });
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const file = try Io.Dir.path.join(a, &.{ dir, "file" });
+
+    const opts = try Options.parse(io, a, &.{ "push", "toto", file });
+    const list = try push.sources(io, a, .cwd(), opts.paths.items.keys());
+    try std.testing.expectEqualStrings(file, list[0].path);
+    try std.testing.expectEqualStrings("file", list[0].path[list[0].strip..]);
+    try std.testing.expectEqual(3, list[0].stat.size);
+    try std.testing.expectError(error.PathConflict, push.sources(io, a, .cwd(), &.{ "file", file }));
+    try std.testing.expectError(error.InvalidPath, Options.parse(io, a, &.{ "pull", "toto", file }));
 }

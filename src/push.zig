@@ -16,6 +16,7 @@ const prefix_size = 128 << 10; // One maximum-sized Xet chunk.
 
 const Pending = struct {
     path: Str,
+    name: Str,
     key: Hash,
     size: u64,
     mtime: i64,
@@ -36,18 +37,30 @@ const Pending = struct {
     }
 };
 
-pub const Source = struct { path: Str, stat: Io.File.Stat };
+pub const Source = struct { path: Str, stat: Io.File.Stat, strip: usize };
 
 // Check explicit sources before creating a bucket. Reuse the stat for regular files.
 pub fn sources(io: Io, arena: std.mem.Allocator, root: Io.Dir, paths: []const Str) ![]Source {
     const list = try arena.alloc(Source, paths.len);
+    // Each absolute source claims one top-level name in the bucket.
+    var absolute: std.StringHashMapUnmanaged(void) = .empty;
+    for (paths, list) |path, *item| {
+        item.path = path;
+        item.strip = 0;
+        if (!Io.Dir.path.isAbsolute(path)) continue;
+        const name = Io.Dir.path.basename(path);
+        if ((try absolute.getOrPut(arena, name)).found_existing) return error.PathConflict;
+        item.strip = path.len - name.len;
+    }
     var parent = Parent{ .dir = root };
     defer parent.close(io);
-    for (paths, list) |path, *item| {
+    for (list) |*item| {
+        const path = item.path;
+        if (absolute.count() != 0 and item.strip == 0 and absolute.contains(std.mem.sliceTo(path, '/')))
+            return error.PathConflict;
         errdefer std.log.err("cannot scan {f}", .{std.zig.fmtString(path)});
         try parent.select(io, root, path);
-        const stat = try parent.stat(io, path);
-        item.* = .{ .path = path, .stat = stat };
+        item.stat = try parent.stat(io, path);
     }
     return list;
 }
@@ -265,7 +278,7 @@ const Scan = struct {
     fn process(scan: *Scan, parent: *Parent, item: Pending) !void {
         const s = scan.sync;
         const compare = item.needsComparison(s.checksum);
-        if (s.dry and !compare) return s.change(item.path, item.size);
+        if (s.dry and !compare) return s.change(item.name, item.size);
         try parent.select(s.io, scan.root, item.path);
         const id = try scan.upload.resolve(s, parent.*, item);
         try scan.record(item, id, compare);
@@ -278,15 +291,15 @@ const Scan = struct {
             s.same += 1;
             return;
         }
-        s.change(item.path, item.size);
+        s.change(item.name, item.size);
         if (s.dry) return;
-        try scan.upload.batch.add(item.path, id, item.mtime);
+        try scan.upload.batch.add(item.name, id, item.mtime);
         if (scan.upload.batch.count == 1000) try scan.upload.flush(s.hub, false);
     }
 
-    fn add(scan: *Scan, path: Str, stat: Io.File.Stat) !void {
+    fn add(scan: *Scan, path: Str, stat: Io.File.Stat, strip: usize) !void {
         const s = scan.sync;
-        const remote = s.tree.getPtr(path);
+        const remote = s.tree.getPtr(path[strip..]);
         if (remote) |old| {
             if (try s.skipByTime(path, stat, old, .push)) {
                 s.same += 1;
@@ -294,8 +307,10 @@ const Scan = struct {
             }
         }
         const key = Index.key(path, stat);
+        const owned = try scan.scratch.allocator().dupe(u8, path);
         try scan.batch.append(gpa, .{
-            .path = try scan.scratch.allocator().dupe(u8, path),
+            .path = owned,
+            .name = owned[strip..],
             .key = key,
             .size = stat.size,
             .mtime = stat.mtime.toMilliseconds(),
@@ -305,7 +320,7 @@ const Scan = struct {
         if (scan.batch.items.len == 4096) try scan.flush();
     }
 
-    fn walk(scan: *Scan, dir: Io.Dir, prefix: Str) !void {
+    fn walk(scan: *Scan, dir: Io.Dir, prefix: Str, strip: usize) !void {
         const io = scan.sync.io;
         var walker = try dir.walk(gpa);
         defer walker.deinit();
@@ -319,16 +334,17 @@ const Scan = struct {
         while (try walker.next(io)) |entry| {
             if (entry.kind != .file and entry.kind != .unknown) continue;
             var path: Str = entry.path;
-            if (start != 0) {
+            if (start != 0 or Io.Dir.path.sep != '/') {
                 buf.shrinkRetainingCapacity(start);
                 try buf.appendSlice(gpa, path);
+                if (Io.Dir.path.sep != '/') std.mem.replaceScalar(u8, buf.items[start..], Io.Dir.path.sep, '/');
                 path = buf.items;
             }
             errdefer std.log.err("cannot scan {f}", .{std.zig.fmtString(path)});
-            try Paths.check(entry.path);
+            try Paths.check(path[start..]);
             const stat = try entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false });
             if (stat.kind != .file) return error.FileChanged;
-            try scan.add(path, stat);
+            try scan.add(path, stat, strip);
         }
     }
 };
@@ -336,13 +352,13 @@ const Scan = struct {
 pub fn run(s: *Sync, root: Io.Dir, selected: []const Source) !void {
     var scan: Scan = .{ .sync = s, .root = root };
     defer scan.deinit();
-    if (selected.len == 0) try scan.walk(root, "");
+    if (selected.len == 0) try scan.walk(root, "", 0);
     for (selected) |item| switch (item.stat.kind) {
-        .file => try scan.add(item.path, item.stat),
+        .file => try scan.add(item.path, item.stat, item.strip),
         .directory => {
             const dir = try Parent.openRoot(s.io, item.path, .iterate);
             defer dir.close(s.io);
-            try scan.walk(dir, item.path);
+            try scan.walk(dir, item.path, item.strip);
         },
         else => continue,
     };
