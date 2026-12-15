@@ -85,15 +85,33 @@ pub fn hashFile(
     var chunker: xet.chunker.Chunker = .init();
     defer chunker.deinit(gpa);
     var tree: xet.hash.Aggregator = .{};
+
+    // Keep single-buffer files intact for borrowed chunks. Otherwise read ahead
+    // into the other half while hashing this one.
+    const block = if (size <= s.buffer.len) s.buffer.len else s.buffer.len / 2;
+    var part = s.buffer[0..@min(size, block)];
+    var spare = s.buffer[block..];
+    if (try file.readPositionalAll(s.io, part, 0) != part.len) return error.FileChanged;
+
     var offset: u64 = 0;
-    while (offset < size) {
-        const part = s.buffer[0..@min(size - offset, s.buffer.len)];
-        if (try file.readPositionalAll(s.io, part, offset) != part.len) return error.FileChanged;
+    while (part.len != 0) {
         offset += part.len;
+        const next = spare[0..@min(size - offset, spare.len)];
+        var read = if (next.len != 0) s.io.async(Io.File.readPositionalAll, .{ file, s.io, next, offset }) else null;
+        errdefer if (read) |*job| {
+            _ = job.cancel(s.io) catch {};
+        };
+
         if (copy) |writer| try writer.writeAll(part);
         var it: xet.chunker.Iterator = .{ .io = s.io, .input = part, .final = offset == size };
         while (try it.next(&chunker, gpa)) |chunk|
             try record(&tree, capture, chunk);
+
+        if (read) |*job| {
+            if (try job.await(s.io) != next.len) return error.FileChanged;
+        }
+        spare = part;
+        part = next;
     }
     if ((try chunker.finish(gpa)).chunk) |chunk|
         try record(&tree, capture, chunk);
