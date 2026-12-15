@@ -346,10 +346,12 @@ const Upload = struct {
 
     // Publish only after every referenced object has reached the CAS.
     fn flush(u: *Upload, hub: *Hub, final: bool) !void {
+        try u.batch.wait();
         if (u.session) |*session| {
             if (final) try session.finish() else try session.flushBatch();
         }
         try u.batch.publish(hub);
+        if (final) try u.batch.wait();
     }
 
     fn indexRemote(u: *Upload, tree: Hub.Tree) !void {
@@ -430,6 +432,12 @@ const Upload = struct {
         return session;
     }
 
+    // A file can fill an Xorb before the next explicit flush.
+    fn waitBatch(context: *anyopaque) !void {
+        const batch: *Hub.Batch = @ptrCast(@alignCast(context));
+        try batch.wait();
+    }
+
     fn openSession(u: *Upload, s: *Sync) !*xet.Client.UploadSession {
         if (u.session) |*session| {
             if (!s.expiring()) return session;
@@ -440,6 +448,7 @@ const Upload = struct {
         u.client.?.shard_cache = s.index.dir;
         u.session = try u.client.?.uploadSession(gpa, .{ .sha256 = false });
         u.session.?.upload_window = window;
+        u.session.?.before_upload = .{ .context = &u.batch, .call = waitBatch };
         return &u.session.?;
     }
 

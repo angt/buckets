@@ -139,8 +139,15 @@ pub fn connect(h: *Hub, push: bool) !xet.Client {
 pub const Batch = struct {
     body: std.Io.Writer.Allocating = .init(std.heap.smp_allocator),
     count: usize = 0,
+    pending: ?struct {
+        req: std.http.Client.Request,
+        scratch: std.heap.ArenaAllocator,
+        path: Str,
+        count: usize,
+    } = null,
 
     pub fn deinit(batch: *Batch) void {
+        batch.wait() catch {};
         batch.body.deinit();
     }
 
@@ -157,16 +164,30 @@ pub const Batch = struct {
         batch.count += 1;
     }
 
+    // The full request body is flushed before reusing its buffer. Only the
+    // response needs to wait while the next batch is packed.
     pub fn publish(batch: *Batch, hub: *Hub) !void {
+        std.debug.assert(batch.pending == null);
         if (batch.count == 0) return;
         var scratch = std.heap.ArenaAllocator.init(hub.http.allocator);
-        defer scratch.deinit();
+        errdefer scratch.deinit();
         const a = scratch.allocator();
         const path = try mem.concat(a, u8, &.{ hub.base, "/batch" });
-        const response = try hub.request(a, path, .{ .batch = batch.body.written() });
-        try checkBatch(a, response.body, batch.count);
+        const req = try hub.send(a, path, .{ .batch = batch.body.written() });
+        batch.pending = .{ .req = req, .scratch = scratch, .path = path, .count = batch.count };
         batch.body.clearRetainingCapacity();
         batch.count = 0;
+    }
+
+    pub fn wait(batch: *Batch) !void {
+        if (batch.pending) |*p| {
+            defer batch.pending = null;
+            defer p.scratch.deinit();
+            defer p.req.deinit();
+            const a = p.scratch.allocator();
+            const response = try receive(&p.req, a, p.path, .batch);
+            try checkBatch(a, response.body, p.count);
+        }
     }
 };
 
@@ -203,6 +224,12 @@ const Request = union(enum) { get, tree, create: []u8, batch: []u8 };
 const Response = struct { body: Str, next: ?Str };
 
 fn request(h: *Hub, arena: Allocator, path: Str, action: Request) !Response {
+    var req = try h.send(arena, path, action);
+    defer req.deinit();
+    return receive(&req, arena, path, std.meta.activeTag(action));
+}
+
+fn send(h: *Hub, arena: Allocator, path: Str, action: Request) !std.http.Client.Request {
     const url = try mem.concat(arena, u8, &.{ h.origin, path });
     const payload: ?[]u8 = switch (action) {
         .get, .tree => null,
@@ -218,8 +245,12 @@ fn request(h: *Hub, arena: Allocator, path: Str, action: Request) !Response {
             .content_type = if (payload == null) .omit else .{ .override = content_type },
         },
     });
-    defer req.deinit();
+    errdefer req.deinit();
     if (payload) |data| try req.sendBodyComplete(data) else try req.sendBodiless();
+    return req;
+}
+
+fn receive(req: *std.http.Client.Request, arena: Allocator, path: Str, action: std.meta.Tag(Request)) !Response {
     var res = try req.receiveHead(&.{});
     switch (res.head.status) {
         .ok, .created => {},
