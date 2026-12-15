@@ -5,10 +5,12 @@ const Io = std.Io;
 const fs = Io.Dir.path;
 const Str = []const u8;
 
-// A whole bucket maps to one local root.
+// Map bucket paths to local sources before scanning files.
 root: ?Str = null,
 cwd: ?Str = null,
-items: std.StringArrayHashMapUnmanaged(bool) = .empty,
+items: std.StringArrayHashMapUnmanaged(Entry) = .empty,
+
+const Entry = struct { local: Str, found: bool = false };
 
 pub fn check(path: Str) !void {
     if (fs.componentIterator(path).root() != null) return error.InvalidPath;
@@ -24,53 +26,46 @@ pub fn check(path: Str) !void {
 // Expand only leading parents. Leave named components for the no-follow walk.
 fn pushPath(p: *Paths, io: Io, arena: mem.Allocator, arg: Str) !Str {
     var parts = fs.componentIterator(arg);
-    if (parts.root() != null) return arg;
     var base: ?Str = null;
+    var tail: ?Str = if (parts.root() != null) arg else null;
     while (parts.next()) |part| {
         if (mem.eql(u8, part.name, ".")) continue;
-        if (!mem.eql(u8, part.name, "..")) {
-            const dir = base orelse return arg;
-            return fs.join(arena, &.{ dir, arg[part.path.len - part.name.len ..] });
-        }
-        if (p.cwd == null) p.cwd = try std.process.currentPathAlloc(io, arena);
-        base = fs.dirname(base orelse p.cwd.?) orelse return error.InvalidPath;
+        if (mem.eql(u8, part.name, "..")) {
+            if (tail != null) return error.InvalidPath;
+            if (p.cwd == null) p.cwd = try std.process.currentPathAlloc(io, arena);
+            base = fs.dirname(base orelse p.cwd.?) orelse return error.InvalidPath;
+        } else if (tail == null) tail = arg[part.path.len - part.name.len ..];
     }
     const dir = base orelse return arg;
-    return fs.join(arena, &.{ dir, "." });
+    return fs.join(arena, &.{ dir, tail orelse "." });
 }
 
 pub fn add(p: *Paths, io: Io, arena: mem.Allocator, input: Str, push: bool) !void {
     if (p.root != null) return error.Usage;
     const arg = if (push) try p.pushPath(io, arena, input) else input;
-    if (fs.isAbsolute(arg)) {
-        if (!push) return error.InvalidPath;
-        var parts = fs.componentIterator(arg);
-        const last = parts.last() orelse return error.InvalidPath;
-        const contents = mem.eql(u8, last.name, ".");
-        const source = if (contents) parts.previous() orelse return error.InvalidPath else last;
-        try check(source.name);
-        while (parts.previous()) |part| {
-            if (mem.eql(u8, part.name, "..")) return error.InvalidPath;
-        }
-        if (!contents) return p.items.put(arena, source.path, false);
-        if (p.items.count() != 0) return error.Usage;
-        p.root = source.path;
-        return;
-    }
+    const absolute = fs.isAbsolute(arg);
+    if (absolute and !push) return error.InvalidPath;
+
     var path = mem.trimEnd(u8, arg, "/");
     while (mem.cutPrefix(u8, path, "./")) |rest| path = rest;
-    const root = if (mem.eql(u8, path, ".")) path else mem.cutSuffix(u8, path, "/.");
-    if (root) |dir| {
+    var parts = fs.componentIterator(path);
+    const last = parts.last() orelse return error.InvalidPath;
+    const contents = mem.eql(u8, last.name, ".");
+    const source = if (contents) parts.previous() orelse last else last;
+    const local = if (absolute) source.path else mem.cutSuffix(u8, path, "/.") orelse path;
+    const name = if (absolute) source.name else local;
+    if (!mem.eql(u8, path, ".")) try check(name);
+    if (contents) {
         if (p.items.count() != 0) return error.Usage;
-        if (!mem.eql(u8, dir, ".")) try check(dir);
-        p.root = dir;
+        p.root = local;
         return;
     }
-    try check(path);
-    try p.items.put(arena, path, false);
+    const slot = try p.items.getOrPut(arena, name);
+    if (slot.found_existing and !mem.eql(u8, slot.value_ptr.local, local)) return error.PathConflict;
+    slot.value_ptr.* = .{ .local = local };
 }
 
-fn lookup(p: *const Paths, path: Str) ?*bool {
+fn lookup(p: *const Paths, path: Str) ?*Entry {
     var name = path;
     while (true) {
         if (p.items.getPtr(name)) |found| return found;
@@ -79,28 +74,28 @@ fn lookup(p: *const Paths, path: Str) ?*bool {
 }
 
 // Only relative selections keep their ancestors in the bucket key.
-pub fn resolve(p: *Paths, bucket: Str) Str {
+pub fn resolve(p: *Paths, bucket: Str) !Str {
     if (p.items.count() == 0) return p.root orelse bucket;
     var i = p.items.count();
     while (i != 0) {
         i -= 1;
-        const path = p.items.keys()[i];
-        if (fs.isAbsolute(path)) continue;
-        const dir = fs.dirname(path) orelse continue;
-        if (p.lookup(dir) != null) p.items.swapRemoveAt(i);
+        const dir = fs.dirname(p.items.keys()[i]) orelse continue;
+        const parent = p.lookup(dir) orelse continue;
+        if (fs.isAbsolute(parent.local)) return error.PathConflict;
+        p.items.swapRemoveAt(i);
     }
     return ".";
 }
 
 pub fn matches(p: *Paths, path: Str) bool {
-    const found = p.lookup(path) orelse return false;
-    found.* = true;
+    const entry = p.lookup(path) orelse return false;
+    entry.found = true;
     return true;
 }
 
 pub fn checkMatches(p: *const Paths) !void {
-    for (p.items.keys(), p.items.values()) |path, found| {
-        if (found) continue;
+    for (p.items.keys(), p.items.values()) |path, entry| {
+        if (entry.found) continue;
         std.log.err("no such bucket path: {f}", .{std.zig.fmtString(path)});
         return error.FileNotFound;
     }
@@ -124,8 +119,8 @@ test "leading parents select local push sources only" {
     var paths: Paths = .{ .cwd = cwd };
     try paths.add(io, a, "../file", true);
     try paths.add(io, a, "../../data", true);
-    try std.testing.expect(paths.items.contains(try fs.join(a, &.{ fs.sep_str, "tmp", "project", "file" })));
-    try std.testing.expect(paths.items.contains(try fs.join(a, &.{ fs.sep_str, "tmp", "data" })));
+    try std.testing.expectEqualStrings(try fs.join(a, &.{ fs.sep_str, "tmp", "project", "file" }), paths.items.get("file").?.local);
+    try std.testing.expectEqualStrings(try fs.join(a, &.{ fs.sep_str, "tmp", "data" }), paths.items.get("data").?.local);
     try std.testing.expectError(error.Usage, paths.add(io, a, "..", true));
 
     var root: Paths = .{ .cwd = cwd };
@@ -133,5 +128,5 @@ test "leading parents select local push sources only" {
     try std.testing.expectError(error.InvalidPath, root.add(io, a, "../work/../file", true));
     try std.testing.expectError(error.InvalidPath, root.add(io, a, "../../..", true));
     try root.add(io, a, "..", true);
-    try std.testing.expectEqualStrings(fs.dirname(cwd).?, root.resolve("bucket"));
+    try std.testing.expectEqualStrings(fs.dirname(cwd).?, try root.resolve("bucket"));
 }

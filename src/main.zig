@@ -153,9 +153,8 @@ fn run(init: std.process.Init) !void {
             return Io.File.stdout().writeStreamingAll(io, usage);
     }
     var opts = try Options.parse(io, arena, args);
-    const local = opts.paths.resolve(opts.name);
-    const paths = opts.paths.items.keys();
-    const partial = paths.len != 0;
+    const local = try opts.paths.resolve(opts.name);
+    const partial = opts.paths.items.count() != 0;
 
     const endpoint = init.environ_map.get("HF_ENDPOINT") orelse "https://huggingface.co";
     const origin = mem.trimEnd(u8, endpoint, "/");
@@ -173,7 +172,7 @@ fn run(init: std.process.Init) !void {
     var root: ?Io.Dir = Parent.openRoot(io, local, mode) catch |err|
         if (!opts.push and err == error.FileNotFound) null else return err;
     defer if (root) |dir| dir.close(io);
-    const sources = if (opts.push) try push.sources(io, arena, root.?, paths) else &.{};
+    const sources = if (opts.push) try push.sources(io, arena, root.?, &opts.paths) else &.{};
     const id = try hub.select(arena, opts.owner, opts.name);
     const tree = try listBucket(&hub, arena, id, &opts);
     if (root == null and !opts.dry) root = try Parent.openRoot(io, local, .create);
@@ -230,14 +229,14 @@ test {
 test "bucket first and explicit root" {
     const a = std.testing.allocator;
     var opt = try Options.parse(std.testing.io, a, &.{ "pull", "toto" });
-    try std.testing.expectEqualStrings("toto", opt.paths.resolve(opt.name));
+    try std.testing.expectEqualStrings("toto", try opt.paths.resolve(opt.name));
     try std.testing.expect(opt.owner == null and !opt.push and !opt.checksum);
     for ([_]Str{ "hf://alice/toto", "hf://buckets/alice/toto/" }) |uri| {
         const args = &.{ "push", "--no-cache", uri, "./out/.", "--checksum" };
         var p = try Options.parse(std.testing.io, a, args);
         try std.testing.expectEqualStrings("alice", p.owner.?);
         try std.testing.expectEqualStrings("toto", p.name);
-        try std.testing.expectEqualStrings("out", p.paths.resolve(p.name));
+        try std.testing.expectEqualStrings("out", try p.paths.resolve(p.name));
         try std.testing.expect(p.push and !p.cache and p.checksum);
     }
     const bad: []const Str = &.{ "pull", "hf://alice/../bad" };
@@ -252,7 +251,7 @@ test "path selection uses complete components" {
     defer arena.deinit();
     const args = &.{ "pull", "toto", "dir/file", "file", "./dir/", "file", "--", "-x" };
     var p = try Options.parse(std.testing.io, arena.allocator(), args);
-    try std.testing.expectEqualStrings(".", p.paths.resolve(p.name));
+    try std.testing.expectEqualStrings(".", try p.paths.resolve(p.name));
     try std.testing.expectEqual(3, p.paths.items.count());
     try std.testing.expect(!p.paths.matches("dirs/file"));
     try std.testing.expect(!p.paths.matches("file.ext"));
@@ -275,10 +274,10 @@ test "absolute push sources use their basename" {
     const file = try Io.Dir.path.join(a, &.{ dir, "file" });
 
     const opts = try Options.parse(io, a, &.{ "push", "toto", file });
-    const list = try push.sources(io, a, .cwd(), opts.paths.items.keys());
+    const list = try push.sources(io, a, .cwd(), &opts.paths);
     try std.testing.expectEqualStrings(file, list[0].path);
     try std.testing.expectEqualStrings("file", list[0].path[list[0].strip..]);
     try std.testing.expectEqual(3, list[0].stat.size);
-    try std.testing.expectError(error.PathConflict, push.sources(io, a, .cwd(), &.{ "file", file }));
+    try std.testing.expectError(error.PathConflict, Options.parse(io, a, &.{ "push", "toto", "file", file }));
     try std.testing.expectError(error.InvalidPath, Options.parse(io, a, &.{ "pull", "toto", file }));
 }

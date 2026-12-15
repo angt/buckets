@@ -40,27 +40,15 @@ const Pending = struct {
 pub const Source = struct { path: Str, stat: Io.File.Stat, strip: usize };
 
 // Check explicit sources before creating a bucket. Reuse the stat for regular files.
-pub fn sources(io: Io, arena: std.mem.Allocator, root: Io.Dir, paths: []const Str) ![]Source {
-    const list = try arena.alloc(Source, paths.len);
-    // Each absolute source claims one top-level name in the bucket.
-    var absolute: std.StringHashMapUnmanaged(void) = .empty;
-    for (paths, list) |path, *item| {
-        item.path = path;
-        item.strip = 0;
-        if (!Io.Dir.path.isAbsolute(path)) continue;
-        const name = Io.Dir.path.basename(path);
-        if ((try absolute.getOrPut(arena, name)).found_existing) return error.PathConflict;
-        item.strip = path.len - name.len;
-    }
+pub fn sources(io: Io, arena: std.mem.Allocator, root: Io.Dir, paths: *const Paths) ![]Source {
+    const list = try arena.alloc(Source, paths.items.count());
     var parent = Parent{ .dir = root };
     defer parent.close(io);
-    for (list) |*item| {
-        const path = item.path;
-        if (absolute.count() != 0 and item.strip == 0 and absolute.contains(std.mem.sliceTo(path, '/')))
-            return error.PathConflict;
+    for (paths.items.keys(), paths.items.values(), list) |name, entry, *item| {
+        const path = entry.local;
         errdefer std.log.err("cannot scan {f}", .{std.zig.fmtString(path)});
         try parent.select(io, root, path);
-        item.stat = try parent.stat(io, path);
+        item.* = .{ .path = path, .stat = try parent.stat(io, path), .strip = path.len - name.len };
     }
     return list;
 }
