@@ -13,6 +13,8 @@ const Capture = Sync.Capture;
 const gpa = std.heap.smp_allocator;
 const probe_min = 256 << 10;
 const window = 8;
+const sample_size = 4096;
+const small_file = Sync.small_file;
 const prefix_size = 128 << 10; // One maximum-sized Xet chunk.
 
 const Pending = struct {
@@ -146,7 +148,7 @@ const Scan = struct {
         while (items.len != 0) {
             const n = scan.probeCount(items);
             if (n > 1) {
-                const prefixes = try scan.prepare(&parent, items[0..n], s.buffer, null);
+                const prefixes = try scan.prepare(&parent, items[0..n], s.buffer[0..small_file], null);
                 try scan.send(&parent, items[0..n], prefixes);
                 items = items[n..];
                 continue;
@@ -166,7 +168,7 @@ const Scan = struct {
         // for initial shard discovery or to overlap slow network probes.
         const probe = scan.upload.session == null or scan.upload.lookAhead();
         var count: usize = 0;
-        var left = s.buffer.len;
+        var left: usize = small_file;
         for (items[0..@min(items.len, window)]) |item| {
             if (item.size < probe_min or item.cached != null or item.remote != null or
                 scan.upload.sizes.contains(item.size)) break;
@@ -188,11 +190,9 @@ const Scan = struct {
     // buffer while the Hub finishes creation and issues that token.
     fn firstBatch(scan: *Scan, parent: *Parent) !usize {
         const s = scan.sync;
-        const buffer = try gpa.alloc(u8, 8 << 20);
-        defer gpa.free(buffer);
         var ready = std.atomic.Value(bool).init(false);
         var task = s.io.async(connect, .{ scan, &ready });
-        const work = scan.prepare(parent, scan.batch.items, buffer, &ready);
+        const work = scan.prepare(parent, scan.batch.items, s.buffer, &ready);
         try task.await(s.io);
         const prefixes = try work;
         try scan.send(parent, scan.batch.items[0..prefixes.len], prefixes);
@@ -221,8 +221,14 @@ const Scan = struct {
             const last = prefixes[prefixes.len - 1];
             const fallback = if (i == 0 and items.len > 1 and items[items.len - 1].size >= probe_min and
                 last.chunks.len != 0) last.chunks[0].hash else null;
+            const head = if (item.size > Sync.rewrite_min and s.save_index and
+                prefix.chunks.len != 0 and prefix.chunks[0].data.len >= sample_size)
+                xet.hash.data(prefix.chunks[0].data[0..sample_size])
+            else
+                null;
             const id = try prefix.upload(scan, parent.*, item, fallback);
             try scan.upload.known.put(gpa, id, {});
+            if (head) |h| try s.rememberPrefix(id, h);
             try scan.record(item, id, false);
         }
     }
@@ -362,7 +368,7 @@ const Upload = struct {
     chunks: std.ArrayList(xet.chunker.Chunk) = .empty,
     nodes: std.ArrayList(xet.hash.Node) = .empty,
     known: xet.hash.Map(void) = .empty,
-    sizes: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    sizes: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     batch: Hub.Batch = .{},
 
     fn deinit(u: *Upload) void {
@@ -388,39 +394,64 @@ const Upload = struct {
         try u.known.ensureTotalCapacity(gpa, @intCast(tree.count()));
         for (tree.values()) |file| {
             u.known.putAssumeCapacity(file.id, {});
-            try u.sizes.put(gpa, file.size, {});
+            const entry = try u.sizes.getOrPut(gpa, file.size);
+            entry.value_ptr.* = !entry.found_existing;
         }
     }
 
     fn resolve(u: *Upload, s: *Sync, parent: Parent, item: Pending) !Hash {
-        if (item.cached) |id| if (u.known.contains(id)) return id;
+        if (item.cached) |id| if (u.known.contains(id)) {
+            if (item.size > Sync.rewrite_min) try s.rememberPrefix(id, null);
+            return id;
+        };
         const file = try parent.openFile(s.io, item.path);
         defer file.close(s.io);
-        const id = try u.fileId(s, file, item);
+        const head = if (!s.dry and item.size > Sync.rewrite_min and (s.save_index or s.index.old.count() != 0))
+            xet.hash.data(try readPart(s.io, file, 0, item.size, s.buffer[0..sample_size]))
+        else
+            null;
+        const id = try u.fileId(s, file, item, head);
         try item.check(try file.stat(s.io));
+        if (head) |h| try s.rememberPrefix(id, h);
+        if (!s.dry) try u.known.put(gpa, id, {});
         return id;
     }
 
-    fn fileId(u: *Upload, s: *Sync, file: Io.File, item: Pending) !Hash {
+    // Keep comparisons local when a copy or a metadata-only update is possible.
+    fn canStream(u: *const Upload, s: *const Sync, item: Pending, head: ?Hash) bool {
+        if (item.size <= Sync.rewrite_min) return false;
+        const old = item.remote orelse return false;
+        const unique = u.sizes.get(item.size) orelse return true;
+        if (!unique or old.size != item.size or item.needsComparison(s.checksum)) return false;
+        const previous = s.index.get(Sync.prefixKey(old.id)) orelse return false;
+        return !xet.hash.eql(previous, head orelse return false);
+    }
+
+    fn fileId(u: *Upload, s: *Sync, file: Io.File, item: Pending, head: ?Hash) !Hash {
         if (s.dry) return s.hashFile(file, item.size, null, .none);
         var base: ?Hash = null;
         if (item.remote) |old| {
-            if (@min(item.size, old.size) > s.buffer.len) base = old.id;
+            if (@min(item.size, old.size) > small_file) base = old.id;
         }
         // Scan only when an existing object or parts of the old version could be reused.
         var prepared: Capture = .none;
         if (item.cached == null and (base != null or u.sizes.contains(item.size))) {
-            prepared = u.capture(item.size, s.buffer.len);
+            if (base != null and u.canStream(s, item, head)) {
+                const session = try u.getSession(s, item.size);
+                if (try session.tryStream(file, item.size, base)) |result| {
+                    if (result.size != item.size) return error.FileChanged;
+                    return result.file_hash;
+                }
+            }
+            prepared = u.capture(item.size);
             const id = try s.hashFile(file, item.size, null, prepared);
             if (u.known.contains(id)) return id;
         }
-        const id = try u.add(s, file, item.size, prepared, base);
-        try u.known.put(gpa, id, {});
-        return id;
+        return u.add(s, file, item.size, prepared, base);
     }
 
-    fn capture(u: *Upload, size: u64, buf_len: usize) Capture {
-        if (size <= buf_len) {
+    fn capture(u: *Upload, size: u64) Capture {
+        if (size <= small_file) {
             u.chunks.clearRetainingCapacity();
             return .{ .chunks = &u.chunks };
         }
@@ -486,16 +517,86 @@ const Upload = struct {
         const session = try u.getSession(s, size);
         switch (prepared) {
             .chunks => |chunks| return (try session.addChunks(chunks.items)).file_hash,
-            .nodes => |nodes| if (nodes.items.len < Sync.max_nodes)
-                return (try session.addIndexed(file, nodes.items, base)).file_hash,
+            .nodes => |nodes| if (nodes.items.len < Sync.max_nodes) {
+                // The scan is complete. Only the nodes survive, so reuse its scratch.
+                const saved = session.read_buffer;
+                defer session.read_buffer = saved;
+                session.read_buffer = s.buffer;
+                return (try session.addIndexed(file, nodes.items, base)).file_hash;
+            },
             .none => {},
         }
-        if (size <= s.buffer.len) {
+        if (size <= small_file) {
             const data = try readPart(s.io, file, 0, size, s.buffer);
             return (try session.addBytes(data)).file_hash;
         }
-        // Xet reads directly into its own buffer. Read-ahead here would copy the same bytes.
-        var reader = file.reader(s.io, &.{});
-        return (try session.addFile(&reader.interface)).file_hash;
+        // A base lets tryStream decline in favor of addIndexed. After a
+        // capped scan we cannot take that path, so skip the plan lookup.
+        const result = try session.tryStream(file, size, null) orelse blk: {
+            // Xet reads directly into its own buffer.
+            var reader = file.reader(s.io, &.{});
+            break :blk try session.addFile(&reader.interface);
+        };
+        if (result.size != size) return error.FileChanged;
+        return result.file_hash;
     }
 };
+
+test "rewrite selection preserves copies, checksum comparisons and timestamp changes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const old: Hub.File = .{ .id = @splat(1), .size = Sync.rewrite_min + 1, .mtime = .{ .nanoseconds = 0 } };
+    var item: Pending = .{ .path = "a", .name = "a", .key = @splat(2), .mtime = 1, .size = old.size, .cached = null, .remote = &old };
+    var u: Upload = .{};
+    defer u.deinit();
+    try u.sizes.put(gpa, old.size, true);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var index: Index = .{ .dir = tmp.dir, .name = @splat('z') };
+    var s: Sync = undefined;
+    s.index = &index;
+    s.arena = arena.allocator();
+    s.checksum = false;
+    s.save_index = true;
+    const head: Hash = @splat(3);
+    const changed: Hash = @splat(4);
+    try std.testing.expect(!u.canStream(&s, item, changed));
+    try s.rememberPrefix(old.id, head);
+    try index.save(io);
+    try index.read(io, s.arena);
+    try std.testing.expect(!u.canStream(&s, item, head));
+    try std.testing.expect(u.canStream(&s, item, changed));
+    s.checksum = true;
+    try std.testing.expect(!u.canStream(&s, item, changed));
+    s.checksum = false;
+    try u.sizes.put(gpa, old.size, false);
+    try std.testing.expect(!u.canStream(&s, item, changed));
+    item.size += 1;
+    try std.testing.expect(u.canStream(&s, item, null));
+    item.remote = null;
+    try std.testing.expect(!u.canStream(&s, item, changed));
+}
+
+test "Upload.add rejects truncation in tryStream and addFile" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "empty", .{ .read = true });
+    defer file.close(io);
+
+    var hub: Hub = undefined;
+    hub.expires = std.math.maxInt(i64);
+    var s: Sync = undefined;
+    s.io = io;
+    s.hub = &hub;
+    for ([_]u64{ 4 << 20, 8 << 20 }) |size| {
+        var u: Upload = .{};
+        defer u.deinit();
+        u.client = try xet.Client.init(a, io, "", "");
+        u.session = try u.client.?.uploadSession(a, .{});
+        try std.testing.expectError(error.FileChanged, u.add(&s, file, size, .none, null));
+    }
+}

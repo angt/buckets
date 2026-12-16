@@ -12,7 +12,7 @@ io: Io,
 arena: std.mem.Allocator,
 hub: *Hub,
 tree: Hub.Tree,
-buffer: []u8,
+buffer: *Buffer,
 index: *Index,
 load_index: bool,
 save_index: bool,
@@ -45,6 +45,23 @@ pub fn remember(s: *Sync, key: Hash, id: Hash) !void {
     if (s.save_index) try s.index.remember(s.arena, key, id);
 }
 
+// Holds a full Xet read buffer or a batch of borrowed small-file chunks.
+pub const Buffer = [8 << 20]u8;
+pub const small_file = 2 << 20;
+pub const rewrite_min = 64 << 20;
+
+// A prefix can rule out equality. Never use it to identify a local file.
+pub fn prefixKey(id: Hash) Hash {
+    return xet.hash.keyed(id, "buckets prefix");
+}
+
+pub fn rememberPrefix(s: *Sync, id: Hash, prefix: ?Hash) !void {
+    if (!s.save_index) return;
+    const key = prefixKey(id);
+    const value = prefix orelse s.index.get(key) orelse return;
+    try s.remember(key, value);
+}
+
 pub fn skipByTime(s: *Sync, path: Str, local: Io.File.Stat, remote: *const Hub.File) !bool {
     if (s.checksum or local.size != remote.size) return false;
     const time = remote.mtime orelse return false;
@@ -53,7 +70,10 @@ pub fn skipByTime(s: *Sync, path: Str, local: Io.File.Stat, remote: *const Hub.F
     // A time match alone cannot establish the local content ID.
     if (s.save_index and (s.load_index or s.index.old.count() != 0)) {
         const key = Index.key(path, local);
-        if (try s.cached(key)) |id| try s.remember(key, id);
+        const id = try s.cached(key);
+        // The next push compares the prefix against the remote version.
+        if (local.size > rewrite_min) try s.rememberPrefix(remote.id, null);
+        if (id) |known| try s.remember(key, known);
     }
     return true;
 }
@@ -90,9 +110,10 @@ pub fn hashFile(
 
     // Keep single-buffer files intact for borrowed chunks. Otherwise read ahead
     // into the other half while hashing this one.
-    const block = if (size <= s.buffer.len) s.buffer.len else s.buffer.len / 2;
-    var part = s.buffer[0..@min(size, block)];
-    var spare = s.buffer[block..];
+    const buffer: []u8 = if (size <= rewrite_min) s.buffer[0..small_file] else s.buffer;
+    const block = if (size <= buffer.len) buffer.len else buffer.len / 2;
+    var part = buffer[0..@min(size, block)];
+    var spare = buffer[block..];
     if (try file.readPositionalAll(s.io, part, 0) != part.len) return error.FileChanged;
 
     var offset: u64 = 0;
@@ -122,4 +143,39 @@ pub fn hashFile(
 
 pub fn expiring(s: *Sync) bool {
     return Io.Timestamp.now(s.io, .real).toSeconds() + 30 >= s.hub.expires;
+}
+
+test "a time match keeps the remote prefix and the verified local ID" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var stat = try tmp.dir.stat(io);
+    stat.size = rewrite_min + 1;
+    const remote: Hub.File = .{ .id = @splat(1), .size = stat.size, .mtime = stat.mtime };
+    const local: Hash = @splat(2);
+    const head: Hash = @splat(3);
+    const key = Index.key("a", stat);
+    const empty: Index = .{ .dir = tmp.dir, .name = @splat('z') };
+    var index = empty;
+    try index.remember(a, key, local);
+    try index.remember(a, prefixKey(remote.id), head);
+    try index.save(io);
+
+    index = empty;
+    var s: Sync = undefined;
+    s.io = io;
+    s.arena = a;
+    s.index = &index;
+    s.load_index = true;
+    s.save_index = true;
+    s.checksum = false;
+    try std.testing.expect(try s.skipByTime("a", stat, &remote));
+    try index.save(io);
+    index = empty;
+    try index.read(io, a);
+    try std.testing.expectEqual(local, index.get(key).?);
+    try std.testing.expectEqual(head, index.get(prefixKey(remote.id)) orelse return error.MissingPrefix);
 }

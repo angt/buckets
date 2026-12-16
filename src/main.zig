@@ -188,7 +188,7 @@ fn run(init: std.process.Init) !void {
         .arena = arena,
         .hub = &hub,
         .tree = tree,
-        .buffer = try arena.alloc(u8, 2 << 20),
+        .buffer = try arena.create(Sync.Buffer),
         .index = &index,
         .load_index = !opts.checksum and index.dir != null,
         .save_index = !partial and index.dir != null,
