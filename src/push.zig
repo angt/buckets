@@ -9,7 +9,6 @@ const Sync = @import("Sync.zig");
 const Index = @import("Index.zig");
 const Str = []const u8;
 const Hash = xet.Hash;
-const Capture = Sync.Capture;
 const gpa = std.heap.smp_allocator;
 const probe_min = 256 << 10;
 const window = 8;
@@ -35,6 +34,11 @@ const Pending = struct {
         return item.size == old.size and (checksum or old.mtime == null);
     }
 
+    fn base(item: Pending) ?Hash {
+        const old = item.remote orelse return null;
+        return if (@min(item.size, old.size) > small_file) old.id else null;
+    }
+
     fn before(_: void, a: Pending, b: Pending) bool {
         return std.mem.lessThan(u8, a.path, b.path);
     }
@@ -52,8 +56,7 @@ pub fn sources(io: Io, arena: std.mem.Allocator, root: Io.Dir, paths: *const Pat
         const covered = try paths.covered(name);
         const path = entry.local;
         errdefer std.log.err("cannot scan {f}", .{std.zig.fmtString(path)});
-        try parent.select(io, root, path);
-        const stat = try parent.stat(io, path);
+        const stat = try parent.selectStat(io, root, path);
         if (stat.kind != .file and stat.kind != .directory) return error.UnsupportedSource;
         if (covered) continue;
         list[n] = .{ .path = path, .stat = stat, .strip = path.len - name.len };
@@ -155,8 +158,7 @@ const Scan = struct {
             }
             const item = items[0];
             items = items[1..];
-            errdefer std.log.err("cannot push {f}", .{std.zig.fmtString(item.path)});
-            try scan.process(&parent, item);
+            try scan.process(&parent, item, null);
         }
     }
 
@@ -199,37 +201,20 @@ const Scan = struct {
         return prefixes.len;
     }
 
-    fn send(
-        scan: *Scan,
-        parent: *Parent,
-        items: []const Pending,
-        prefixes: []const Prefix,
-    ) !void {
-        const s = scan.sync;
+    const Prepared = struct { prefix: Prefix, fallback: ?Hash };
+
+    fn send(scan: *Scan, parent: *Parent, items: []const Pending, prefixes: []const Prefix) !void {
+        if (items.len == 0) return;
+        const last = prefixes[prefixes.len - 1];
+        const fallback = if (items.len > 1 and items[items.len - 1].size >= probe_min and
+            last.chunks.len != 0) last.chunks[0].hash else null;
         var next: usize = 0;
         for (items, prefixes, 0..) |item, prefix, i| {
             if (i >= next and item.size >= probe_min and scan.upload.lookAhead()) {
                 next = @min(items.len, i + window);
-                try scan.upload.prefetch(s, items[i..next], prefixes[i..next]);
+                try scan.upload.prefetch(scan.sync, items[i..next], prefixes[i..next]);
             }
-            errdefer std.log.err("cannot push {f}", .{std.zig.fmtString(item.path)});
-            try parent.select(s.io, scan.root, item.path);
-            if (item.cached) |id| if (scan.upload.known.contains(id)) {
-                try scan.record(item, id, false);
-                continue;
-            };
-            const last = prefixes[prefixes.len - 1];
-            const fallback = if (i == 0 and items.len > 1 and items[items.len - 1].size >= probe_min and
-                last.chunks.len != 0) last.chunks[0].hash else null;
-            const head = if (item.size > Sync.rewrite_min and s.save_index and
-                prefix.chunks.len != 0 and prefix.chunks[0].data.len >= sample_size)
-                xet.hash.data(prefix.chunks[0].data[0..sample_size])
-            else
-                null;
-            const id = try prefix.upload(scan, parent.*, item, fallback);
-            try scan.upload.known.put(gpa, id, {});
-            if (head) |h| try s.rememberPrefix(id, h);
-            try scan.record(item, id, false);
+            try scan.process(parent, item, .{ .prefix = prefix, .fallback = if (i == 0) fallback else null });
         }
     }
 
@@ -276,17 +261,13 @@ const Scan = struct {
         return prefixes.items;
     }
 
-    fn process(scan: *Scan, parent: *Parent, item: Pending) !void {
+    fn process(scan: *Scan, parent: *Parent, item: Pending, prepared: ?Prepared) !void {
+        errdefer std.log.err("cannot push {f}", .{std.zig.fmtString(item.path)});
         const s = scan.sync;
         const compare = item.needsComparison(s.checksum);
         if (s.dry and !compare) return s.change(item.name, item.size);
         try parent.select(s.io, scan.root, item.path);
-        const id = try scan.upload.resolve(s, parent.*, item);
-        try scan.record(item, id, compare);
-    }
-
-    fn record(scan: *Scan, item: Pending, id: Hash, compare: bool) !void {
-        const s = scan.sync;
+        const id = try scan.resolve(parent.*, item, prepared);
         try s.remember(item.key, id);
         if (compare and xet.hash.eql(item.remote.?.id, id)) {
             s.same += 1;
@@ -296,6 +277,34 @@ const Scan = struct {
         if (s.dry) return;
         try scan.upload.batch.add(item.name, id, item.mtime);
         if (scan.upload.batch.count == 1000) try scan.upload.flush(s.hub, false);
+    }
+
+    fn resolve(scan: *Scan, parent: Parent, item: Pending, prepared: ?Prepared) !Hash {
+        const s = scan.sync;
+        const u = &scan.upload;
+        if (item.cached) |id| if (u.known.contains(id)) {
+            if (item.size > Sync.rewrite_min) try s.rememberPrefix(id, null);
+            return id;
+        };
+        var head: ?Hash = null;
+        const id = if (prepared) |p| blk: {
+            const chunks = p.prefix.chunks;
+            if (item.size > Sync.rewrite_min and s.save_index and
+                chunks.len != 0 and chunks[0].data.len >= sample_size)
+                head = xet.hash.data(chunks[0].data[0..sample_size]);
+            break :blk try p.prefix.upload(scan, parent, item, p.fallback);
+        } else blk: {
+            const file = try parent.openFile(s.io, item.path);
+            defer file.close(s.io);
+            if (!s.dry and item.size > Sync.rewrite_min and (s.save_index or s.index.old.count() != 0))
+                head = xet.hash.data(try readPart(s.io, file, 0, item.size, s.buffer[0..sample_size]));
+            const id = try u.fileId(s, file, item, head);
+            try item.check(try file.stat(s.io));
+            break :blk id;
+        };
+        if (head) |h| try s.rememberPrefix(id, h);
+        if (!s.dry) try u.known.put(gpa, id, {});
+        return id;
     }
 
     fn add(scan: *Scan, path: Str, stat: Io.File.Stat, strip: usize) !void {
@@ -399,24 +408,6 @@ const Upload = struct {
         }
     }
 
-    fn resolve(u: *Upload, s: *Sync, parent: Parent, item: Pending) !Hash {
-        if (item.cached) |id| if (u.known.contains(id)) {
-            if (item.size > Sync.rewrite_min) try s.rememberPrefix(id, null);
-            return id;
-        };
-        const file = try parent.openFile(s.io, item.path);
-        defer file.close(s.io);
-        const head = if (!s.dry and item.size > Sync.rewrite_min and (s.save_index or s.index.old.count() != 0))
-            xet.hash.data(try readPart(s.io, file, 0, item.size, s.buffer[0..sample_size]))
-        else
-            null;
-        const id = try u.fileId(s, file, item, head);
-        try item.check(try file.stat(s.io));
-        if (head) |h| try s.rememberPrefix(id, h);
-        if (!s.dry) try u.known.put(gpa, id, {});
-        return id;
-    }
-
     // Keep comparisons local when a copy or a metadata-only update is possible.
     fn canStream(u: *const Upload, s: *const Sync, item: Pending, head: ?Hash) bool {
         if (item.size <= Sync.rewrite_min) return false;
@@ -428,35 +419,40 @@ const Upload = struct {
     }
 
     fn fileId(u: *Upload, s: *Sync, file: Io.File, item: Pending, head: ?Hash) !Hash {
-        if (s.dry) return s.hashFile(file, item.size, null, .none);
-        var base: ?Hash = null;
-        if (item.remote) |old| {
-            if (@min(item.size, old.size) > small_file) base = old.id;
-        }
-        // Scan only when an existing object or parts of the old version could be reused.
-        var prepared: Capture = .none;
-        if (item.cached == null and (base != null or u.sizes.contains(item.size))) {
-            if (base != null and u.canStream(s, item, head)) {
-                const session = try u.getSession(s, item.size);
-                if (try session.tryStream(file, item.size, base)) |result| {
-                    if (result.size != item.size) return error.FileChanged;
-                    return result.file_hash;
-                }
-            }
-            prepared = u.capture(item.size);
-            const id = try s.hashFile(file, item.size, null, prepared);
-            if (u.known.contains(id)) return id;
-        }
-        return u.add(s, file, item.size, prepared, base);
-    }
+        const size = item.size;
+        if (s.dry) return s.hashFile(file, size, .discard);
+        const base = item.base();
+        if (item.cached != null or (base == null and !u.sizes.contains(size)))
+            return u.add(s, file, size);
 
-    fn capture(u: *Upload, size: u64) Capture {
+        // A small scanned file still lives in the buffer. Upload its borrowed
+        // chunks directly if the remote tree has no matching content.
         if (size <= small_file) {
             u.chunks.clearRetainingCapacity();
-            return .{ .chunks = &u.chunks };
+            const id = try s.hashFile(file, size, .{ .chunks = &u.chunks });
+            if (u.known.contains(id)) return id;
+            const session = try u.getSession(s, size);
+            return (try session.addChunks(u.chunks.items)).file_hash;
+        }
+
+        if (base != null and u.canStream(s, item, head)) {
+            const session = try u.getSession(s, size);
+            if (try session.tryStream(file, size, base)) |result| {
+                if (result.size != size) return error.FileChanged;
+                return result.file_hash;
+            }
         }
         u.nodes.clearRetainingCapacity();
-        return .{ .nodes = &u.nodes };
+        const id = try s.hashFile(file, size, .{ .nodes = &u.nodes });
+        if (u.known.contains(id)) return id;
+        if (u.nodes.items.len > Sync.max_nodes) return u.add(s, file, size);
+
+        // Nodes own their hashes. Reuse the scan buffer for missing ranges.
+        const session = try u.getSession(s, size);
+        const saved = session.read_buffer;
+        defer session.read_buffer = saved;
+        session.read_buffer = s.buffer;
+        return (try session.addIndexed(file, u.nodes.items, base)).file_hash;
     }
 
     fn closeSession(u: *Upload) void {
@@ -513,25 +509,12 @@ const Upload = struct {
         return &u.session.?;
     }
 
-    fn add(u: *Upload, s: *Sync, file: Io.File, size: u64, prepared: Capture, base: ?Hash) !Hash {
+    fn add(u: *Upload, s: *Sync, file: Io.File, size: u64) !Hash {
         const session = try u.getSession(s, size);
-        switch (prepared) {
-            .chunks => |chunks| return (try session.addChunks(chunks.items)).file_hash,
-            .nodes => |nodes| if (nodes.items.len < Sync.max_nodes) {
-                // The scan is complete. Only the nodes survive, so reuse its scratch.
-                const saved = session.read_buffer;
-                defer session.read_buffer = saved;
-                session.read_buffer = s.buffer;
-                return (try session.addIndexed(file, nodes.items, base)).file_hash;
-            },
-            .none => {},
-        }
         if (size <= small_file) {
             const data = try readPart(s.io, file, 0, size, s.buffer);
             return (try session.addBytes(data)).file_hash;
         }
-        // A base lets tryStream decline in favor of addIndexed. After a
-        // capped scan we cannot take that path, so skip the plan lookup.
         const result = try session.tryStream(file, size, null) orelse blk: {
             // Xet reads directly into its own buffer.
             var reader = file.reader(s.io, &.{});
@@ -597,6 +580,6 @@ test "Upload.add rejects truncation in tryStream and addFile" {
         defer u.deinit();
         u.client = try xet.Client.init(a, io, "", "");
         u.session = try u.client.?.uploadSession(a, .{});
-        try std.testing.expectError(error.FileChanged, u.add(&s, file, size, .none, null));
+        try std.testing.expectError(error.FileChanged, u.add(&s, file, size));
     }
 }

@@ -78,8 +78,9 @@ pub fn skipByTime(s: *Sync, path: Str, local: Io.File.Stat, remote: *const Hub.F
     return true;
 }
 
-pub const Capture = union(enum) {
-    none,
+const Output = union(enum) {
+    discard,
+    copy: *Io.Writer,
     // Chunks borrow the buffer only when it holds the entire file.
     chunks: *std.ArrayList(xet.chunker.Chunk),
     nodes: *std.ArrayList(xet.hash.Node),
@@ -87,23 +88,19 @@ pub const Capture = union(enum) {
 
 pub const max_nodes = 128 * 1024;
 
-fn record(tree: *xet.hash.Aggregator, capture: Capture, chunk: xet.chunker.Chunk) !void {
+fn record(tree: *xet.hash.Aggregator, output: Output, chunk: xet.chunker.Chunk) !void {
     const node: xet.hash.Node = .{ .hash = chunk.hash, .size = chunk.data.len };
     try tree.add(node);
-    switch (capture) {
-        .none => {},
+    switch (output) {
+        .discard, .copy => {},
         .chunks => |list| try list.append(gpa, chunk),
-        .nodes => |list| if (list.items.len < max_nodes) try list.append(gpa, node),
+        // Keep one extra node to distinguish an exact fit from a truncated scan.
+        .nodes => |list| if (list.items.len <= max_nodes) try list.append(gpa, node),
     }
 }
 
-pub fn hashFile(
-    s: *Sync,
-    file: Io.File,
-    size: u64,
-    copy: ?*Io.Writer,
-    capture: Capture,
-) !Hash {
+pub fn hashFile(s: *Sync, file: Io.File, size: u64, output: Output) !Hash {
+    std.debug.assert(output != .chunks or size <= small_file);
     var chunker: xet.chunker.Chunker = .init();
     defer chunker.deinit(gpa);
     var tree: xet.hash.Aggregator = .{};
@@ -125,10 +122,10 @@ pub fn hashFile(
             _ = job.cancel(s.io) catch {};
         };
 
-        if (copy) |writer| try writer.writeAll(part);
+        if (output == .copy) try output.copy.writeAll(part);
         var it: xet.chunker.Iterator = .{ .io = s.io, .input = part, .final = offset == size };
         while (try it.next(&chunker, gpa)) |chunk|
-            try record(&tree, capture, chunk);
+            try record(&tree, output, chunk);
 
         if (read) |*job| {
             if (try job.await(s.io) != next.len) return error.FileChanged;
@@ -137,7 +134,7 @@ pub fn hashFile(
         part = next;
     }
     if ((try chunker.finish(gpa)).chunk) |chunk|
-        try record(&tree, capture, chunk);
+        try record(&tree, output, chunk);
     return tree.fileHash();
 }
 
@@ -178,4 +175,18 @@ test "a time match keeps the remote prefix and the verified local ID" {
     try index.read(io, a);
     try std.testing.expectEqual(local, index.get(key).?);
     try std.testing.expectEqual(head, index.get(prefixKey(remote.id)) orelse return error.MissingPrefix);
+}
+
+test "an indexed scan distinguishes an exact fit from overflow" {
+    var nodes: std.ArrayList(xet.hash.Node) = .empty;
+    defer nodes.deinit(gpa);
+    try nodes.ensureTotalCapacity(gpa, max_nodes + 1);
+    try nodes.resize(gpa, max_nodes - 1);
+
+    var tree: xet.hash.Aggregator = .{};
+    const chunk: xet.chunker.Chunk = .{ .data = "x", .hash = xet.hash.data("x") };
+    for ([_]usize{ max_nodes, max_nodes + 1, max_nodes + 1 }) |expected| {
+        try record(&tree, .{ .nodes = &nodes }, chunk);
+        try std.testing.expectEqual(expected, nodes.items.len);
+    }
 }

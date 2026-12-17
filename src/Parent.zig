@@ -12,6 +12,34 @@ pub const OpenMode = enum { access, iterate, create };
 const has_mode = @hasDecl(Io.File.Permissions, "fromMode");
 pub const private_file: Io.File.Permissions = if (has_mode) .fromMode(0o600) else .default_file;
 
+// Zig 0.17.1 opens named atomic files write-only. Xet may need to
+// read back a split chunk before committing a positional download.
+pub fn createReadable(p: Parent, io: Io, name: Str, permissions: Io.File.Permissions) !Io.File.Atomic {
+    while (true) {
+        var id: u64 = undefined;
+        io.random(std.mem.asBytes(&id));
+        const tmp = std.fmt.hex(id);
+        if (std.ascii.eqlIgnoreCase(&tmp, name)) continue;
+        const file = p.dir.createFile(io, &tmp, .{
+            .exclusive = true,
+            .read = true,
+            .permissions = permissions,
+        }) catch |err| switch (err) {
+            error.PathAlreadyExists, error.DeviceBusy, error.FileBusy => continue,
+            else => return err,
+        };
+        return .{
+            .file = file,
+            .file_basename_hex = id,
+            .file_open = true,
+            .file_exists = true,
+            .dir = p.dir,
+            .close_dir_on_deinit = false,
+            .dest_sub_path = name,
+        };
+    }
+}
+
 pub fn replace(io: Io, tmp: *Io.File.Atomic, previous: ?Io.File.Stat) !void {
     if (previous) |old| {
         if (old.kind != .file) return error.UnsafeDestination;
@@ -40,6 +68,11 @@ pub fn select(p: *Parent, io: Io, root: Io.Dir, path: Str) !void {
     const next = try open(io, root, path, false);
     p.close(io);
     p.* = next;
+}
+
+pub fn selectStat(p: *Parent, io: Io, root: Io.Dir, path: Str) !Io.File.Stat {
+    try p.select(io, root, path);
+    return p.stat(io, path);
 }
 
 pub fn open(io: Io, root: Io.Dir, path: Str, create: bool) !Parent {
