@@ -105,22 +105,14 @@ const Prefix = struct {
         const file = try parent.openFile(io, item.path);
         defer file.close(io);
         try item.check(try file.stat(io));
-        var dest: xet.Client.UploadSession.File = undefined;
-        try session.beginFile(&dest);
-        defer dest.deinit();
-        try dest.publisher.writePrepared(prefix.chunks);
-        try dest.write(prefix.tail);
-        // Keep the remaining prefixes intact while streaming this file.
-        if (session.read_buffer.len == 0) session.read_buffer = try gpa.alloc(u8, 8 << 20);
-        var offset: u64 = prefix.len;
-        while (offset < item.size) {
-            const part = try readPart(io, file, offset, item.size, session.read_buffer);
-            offset += part.len;
-            if (offset == item.size) try dest.publisher.writeLast(part) else try dest.write(part);
-        }
-        const id = (try dest.finish()).file_hash;
+        var reader = file.reader(io, &.{});
+        try reader.seekTo(prefix.len);
+        var rest = reader.interface.limited(.limited64(item.size - prefix.len), &.{});
+        const result = session.addPrefixed(&rest.interface, prefix.chunks, prefix.tail) catch |err|
+            return reader.err orelse err;
+        if (result.size != item.size) return error.FileChanged;
         try item.check(try file.stat(io));
-        return id;
+        return result.file_hash;
     }
 };
 
@@ -449,10 +441,7 @@ const Upload = struct {
 
         // Nodes own their hashes. Reuse the scan buffer for missing ranges.
         const session = try u.getSession(s, size);
-        const saved = session.read_buffer;
-        defer session.read_buffer = saved;
-        session.read_buffer = s.buffer;
-        return (try session.addIndexed(file, u.nodes.items, base)).file_hash;
+        return (try session.addIndexedWithBuffer(file, u.nodes.items, base, s.buffer)).file_hash;
     }
 
     fn closeSession(u: *Upload) void {
@@ -504,6 +493,7 @@ const Upload = struct {
         u.client = try s.hub.connect(true);
         u.client.?.shard_cache = s.index.dir;
         u.session = try u.client.?.uploadSession(gpa, .{ .sha256 = false });
+        u.session.?.retain_results = false;
         u.session.?.upload_window = window;
         u.session.?.before_upload = .{ .context = &u.batch, .call = waitBatch };
         return &u.session.?;
