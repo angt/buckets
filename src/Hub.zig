@@ -111,7 +111,7 @@ fn create(h: *Hub, id: Str) anyerror!void {
     defer scratch.deinit();
     var body = "{\"visibility\":\"private\"}".*;
     _ = try h.request(scratch.allocator(), h.base, .{ .create = &body });
-    std.debug.print("created private bucket {s}\n", .{id});
+    @import("Progress.zig").print("created private bucket {s}\n", .{id});
 }
 
 pub fn waitCreated(h: *Hub) !void {

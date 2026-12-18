@@ -54,6 +54,12 @@ fn nextBatch(todo: []const Want) []const Want {
     return batch;
 }
 
+fn sizeOf(items: []const Want) u64 {
+    var n: u64 = 0;
+    for (items) |want| n +|= want.file.size;
+    return n;
+}
+
 pub fn run(s: *Sync, root: ?Io.Dir) !void {
     const dir = root orelse {
         // Dry run into a directory that does not exist yet.
@@ -65,11 +71,14 @@ pub fn run(s: *Sync, root: ?Io.Dir) !void {
     try d.plan();
     var todo: []const Want = d.todo.items;
     if (todo.len == 0) return;
+    if (s.progress) |p| p.total.store(p.completed +| sizeOf(todo), .monotonic);
     const targets = try s.arena.alloc(Target, @min(todo.len, batch_limit));
     while (todo.len != 0) {
         const batch = nextBatch(todo);
         todo = todo[batch.len..];
+        if (s.progress) |p| p.begin(sizeOf(batch));
         try d.restore(batch, targets[0..batch.len], todo.len != 0);
+        if (s.progress) |p| p.finish();
     }
 }
 

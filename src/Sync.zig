@@ -20,6 +20,7 @@ save_index: bool,
 dry: bool,
 cache: bool,
 checksum: bool,
+progress: ?*@import("Progress.zig") = null,
 changed: usize = 0,
 same: usize = 0,
 bytes: u64 = 0,
@@ -127,6 +128,7 @@ pub fn hashFile(s: *Sync, file: Io.File, size: u64, output: Output) !Hash {
         var it: xet.chunker.Iterator = .{ .io = s.io, .input = part, .final = offset == size };
         while (try it.next(&chunker, gpa)) |chunk|
             try record(&tree, output, chunk);
+        if (output == .discard) if (s.progress) |p| p.scanned(part.len);
 
         if (read) |*job| {
             if (try job.await(s.io) != next.len) return error.FileChanged;

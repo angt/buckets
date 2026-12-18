@@ -4,6 +4,7 @@ const mem = std.mem;
 const Str = []const u8;
 const Hub = @import("Hub.zig");
 const Index = @import("Index.zig");
+const Progress = @import("Progress.zig");
 const Sync = @import("Sync.zig");
 const Paths = @import("Paths.zig");
 const Parent = @import("Parent.zig");
@@ -11,10 +12,10 @@ const push = @import("push.zig");
 const pull = @import("pull.zig");
 
 // Skip the 256 KiB per-thread signal stack when the crash handler is off.
-pub const std_options: std.Options = if (!std.debug.default_enable_segfault_handler)
-    .{ .signal_stack_size = null }
-else
-    .{};
+pub const std_options: std.Options = .{
+    .signal_stack_size = if (std.debug.default_enable_segfault_handler) (std.Options{}).signal_stack_size else null,
+    .logFn = Progress.log,
+};
 
 const usage =
     \\Usage
@@ -156,7 +157,7 @@ fn listBucket(hub: *Hub, arena: mem.Allocator, id: Str, opts: *Options) !Hub.Tre
 }
 
 fn run(init: std.process.Init) !void {
-    const io = init.io;
+    var io = init.io;
     const arena = init.arena.allocator();
     const args = (try init.minimal.args.toSlice(arena))[1..];
     if (args.len == 0) return Io.File.stdout().writeStreamingAll(io, usage);
@@ -172,6 +173,9 @@ fn run(init: std.process.Init) !void {
     const endpoint = init.environ_map.get("HF_ENDPOINT") orelse "https://huggingface.co";
     const origin = mem.trimEnd(u8, endpoint, "/");
     if (!Hub.trusted(origin)) return error.InvalidEndpoint;
+    var progress: Progress = .{};
+    if (!opts.dry) io = try progress.start(init, opts.push);
+    errdefer progress.stop(init.io);
     var hub: Hub = .{
         .http = .{ .allocator = std.heap.smp_allocator, .io = io },
         .origin = origin,
@@ -193,6 +197,7 @@ fn run(init: std.process.Init) !void {
     var index = try openIndex(init, root, &opts);
     defer if (index.dir) |dir| dir.close(io);
     var sync: Sync = .{
+        .progress = if (progress.task != null) &progress else null,
         .io = io,
         .arena = arena,
         .hub = &hub,
@@ -210,8 +215,16 @@ fn run(init: std.process.Init) !void {
     if (sync.save_index) index.save(io) catch |err|
         std.log.warn("cannot save cache ({s})", .{@errorName(err)});
 
+    progress.stop(init.io);
     const prefix = if (opts.dry) "dry run  " else "";
     const action = if (opts.push) "push" else "pull";
+    if (progress.elapsed) |elapsed| {
+        const mark = if (progress.color == .none) "✓" else "\x1b[1;32m✓\x1b[0m";
+        std.debug.print(" {s} {s} {s}  {d} changed, {d} unchanged  {Bi:.1} in {f}\n", .{
+            mark, action, id, sync.changed, sync.same, sync.bytes, elapsed,
+        });
+        return;
+    }
     std.debug.print("{s}{s} {s}  {d} changed, {d} unchanged, {d} bytes changed\n", .{
         prefix, action, id, sync.changed, sync.same, sync.bytes,
     });

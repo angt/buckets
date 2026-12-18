@@ -260,7 +260,9 @@ const Scan = struct {
         const compare = item.needsComparison(s.checksum);
         if (s.dry and !compare) return s.change(item.name, item.size);
         try parent.select(s.io, scan.root, item.path);
+        if (s.progress) |p| p.begin(item.size);
         const id = try scan.resolve(parent.*, item, prepared);
+        if (s.progress) |p| p.finish();
         try s.remember(item.key, id);
         if (compare and xet.hash.eql(item.remote.?.id, id)) {
             s.same += 1;
@@ -360,6 +362,11 @@ pub fn run(s: *Sync, root: Io.Dir, selected: []const Source) !void {
         },
         else => unreachable,
     };
+    if (s.progress) |p| {
+        var total = p.completed;
+        for (scan.batch.items) |item| total +|= item.size;
+        p.total.store(total, .monotonic);
+    }
     try scan.flush();
     try scan.upload.flush(s.hub, true);
 }
