@@ -201,13 +201,13 @@ const Scan = struct {
         ready: ?*const std.atomic.Value(bool),
     ) ![]const Prefix {
         const s = scan.sync;
-        const compute = s.budget.compute orelse s.io;
+        const compute = s.budget.compute orelse xet.Compute{ .io = s.io };
         const arena = scan.scratch.allocator();
         const limit = if (ready == null) buffer.len / items.len else buffer.len;
         var jobs: [prefix_batch]Io.Future(std.mem.Allocator.Error!Prefix) = undefined;
         var active: usize = 0;
         errdefer for (jobs[0..active]) |*job| {
-            _ = job.cancel(compute) catch {};
+            _ = job.cancel(compute.io) catch {};
         };
         var space = buffer;
         var prefixes: std.ArrayList(Prefix) = .empty;
@@ -222,7 +222,7 @@ const Scan = struct {
             const data = try readPart(s.io, file, 0, item.size, dest);
             try item.check(try file.stat(s.io));
             if (ready == null) {
-                jobs[active] = compute.async(xet.Scan.prefix, .{ arena, compute, data, data.len == item.size });
+                jobs[active] = compute.io.async(xet.Scan.prefix, .{ arena, compute, data, data.len == item.size });
                 active += 1;
             } else try prefixes.append(arena, try xet.Scan.prefix(arena, compute, data, data.len == item.size));
             space = space[data.len..];
@@ -231,7 +231,7 @@ const Scan = struct {
             try prefixes.resize(arena, active);
             while (active > 0) {
                 active -= 1;
-                prefixes.items[active] = try jobs[active].await(compute);
+                prefixes.items[active] = try jobs[active].await(compute.io);
             }
         }
         return prefixes.items;
@@ -455,7 +455,7 @@ const Upload = struct {
 
     fn getSession(u: *Upload, s: *Sync, size: u64) !*xet.Client.UploadSession {
         const session = try u.openSession(s);
-        session.first_chunk_probe = if (size < probe_min) .adaptive else .per_file;
+        session.probes.first = if (size < probe_min) .adaptive else .per_file;
         return session;
     }
 

@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .xet = .{
-            .url = "git+https://github.com/angt/xet.zig#0e7b63bddfa773b34fac2afcc11d8255e87c5502",
-            .hash = "xet-0.1.0-2xpSQ_OaFwCzvEi_tgdoGmCybHvqBgxQPlF_WonrSixQ",
+            .url = "git+https://github.com/angt/xet.zig#2d5eef1a1cd3e907dc019d8868577c6a572ceba3",
+            .hash = "xet-0.1.0-2xpSQ0bZFwCdNQqdsL3Yz8oOn82lfxrKXQK-U1ymuJbk",
         },
     },
     .paths = .{
