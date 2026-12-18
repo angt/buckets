@@ -8,7 +8,7 @@ Sync files and directories with
 Use Zig 0.17.1 on the machine where you'll run `buckets`.
 This builds for your CPU and installs the binary in `~/.local/bin`.
 
-    zig build -Doptimize=ReleaseFast --prefix ~/.local
+    zig build -Doptimize=fast -p ~/.local
 
 ## Usage
 
