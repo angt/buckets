@@ -11,7 +11,7 @@ const Str = []const u8;
 const Hash = xet.Hash;
 const gpa = std.heap.smp_allocator;
 const probe_min = 256 << 10;
-const window = 8;
+const prefix_batch = 8;
 const sample_size = 4096;
 const small_file = Sync.small_file;
 const prefix_size = 128 << 10; // One maximum-sized Xet chunk.
@@ -163,7 +163,7 @@ const Scan = struct {
         const probe = scan.upload.session == null or scan.upload.lookAhead();
         var count: usize = 0;
         var left: usize = small_file;
-        for (items[0..@min(items.len, window)]) |item| {
+        for (items[0..@min(items.len, prefix_batch)]) |item| {
             if (item.size < probe_min or item.cached != null or item.remote != null or
                 scan.upload.sizes.contains(item.size)) break;
             const size = if (probe) prefix_size else item.size;
@@ -200,10 +200,11 @@ const Scan = struct {
         const last = prefixes[prefixes.len - 1];
         const fallback = if (items.len > 1 and items[items.len - 1].size >= probe_min and
             last.chunks.len != 0) last.chunks[0].hash else null;
+        const probes = @min(prefix_batch, scan.sync.jobs orelse prefix_batch);
         var next: usize = 0;
         for (items, prefixes, 0..) |item, prefix, i| {
             if (i >= next and item.size >= probe_min and scan.upload.lookAhead()) {
-                next = @min(items.len, i + window);
+                next = @min(items.len, i + probes);
                 try scan.upload.prefetch(scan.sync, items[i..next], prefixes[i..next]);
             }
             try scan.process(parent, item, .{ .prefix = prefix, .fallback = if (i == 0) fallback else null });
@@ -220,7 +221,7 @@ const Scan = struct {
         const s = scan.sync;
         const arena = scan.scratch.allocator();
         const limit = if (ready == null) buffer.len / items.len else buffer.len;
-        var jobs: [window]Io.Future(anyerror!Prefix) = undefined;
+        var jobs: [prefix_batch]Io.Future(anyerror!Prefix) = undefined;
         var active: usize = 0;
         errdefer for (jobs[0..active]) |*job| {
             _ = job.cancel(s.io) catch {};
@@ -459,7 +460,7 @@ const Upload = struct {
     }
 
     fn prefetch(u: *Upload, s: *Sync, items: []const Pending, prefixes: []const Prefix) !void {
-        var hashes: [window]Hash = undefined;
+        var hashes: [prefix_batch]Hash = undefined;
         var n: usize = 0;
         for (items, prefixes) |item, prefix| {
             if (item.size < probe_min or prefix.chunks.len == 0) continue;
@@ -492,9 +493,11 @@ const Upload = struct {
         }
         u.client = try s.hub.connect(true);
         u.client.?.shard_cache = s.index.dir;
-        u.session = try u.client.?.uploadSession(gpa, .{ .sha256 = false });
+        u.session = try u.client.?.uploadSession(gpa, .{
+            .pack = .{ .sha256 = false },
+            .limits = .{ .max_requests = s.jobs orelse 16 },
+        });
         u.session.?.retain_results = false;
-        u.session.?.upload_window = window;
         u.session.?.before_upload = .{ .context = &u.batch, .call = waitBatch };
         return &u.session.?;
     }

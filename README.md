@@ -16,18 +16,24 @@ Set `HF_TOKEN` or run `hf auth login`. You can pull a public bucket
 without signing in by using `hf://owner/name`.
 
 ```text
-buckets push BUCKET [DIR/.] [PATH...]
-buckets pull BUCKET [DIR/.] [PATH...]
+buckets push [-j N] BUCKET [DIR/.] [PATH...]
+buckets pull [-j N] BUCKET [DIR/.] [PATH...]
 ```
 
 ```sh
 buckets push toto                  # Upload ./toto/ to your toto bucket
 buckets pull toto                  # Download your toto bucket into ./toto/
 buckets push toto tata             # Keep the tata/ directory inside toto
-buckets push toto-test toto/.      # Upload the contents of toto/ to the bucket root
+buckets push -j 4 toto-test toto/. # Upload the contents of toto/ to the bucket root
 buckets pull toto-test backup/.    # Restore the bucket into ./backup/
-buckets pull hf://alice/models config.json weights
+buckets pull -j 4 hf://alice/models config.json weights
 ```
+
+Use `-j N` to limit concurrent Xet requests. With `-j 1` the requests run
+serially. The default is 16, or eight for a multi-file pull with
+`--no-cache`. Push shares the limit across Xorb uploads and deduplication
+lookups. Pull shares it across files and ranges. Local hashing and Hub
+metadata operations run independently.
 
 Start with `.` or `DIR/.` to set the local root for either command.
 `DIR` can be absolute or start with `../`. Omit the paths to sync the whole

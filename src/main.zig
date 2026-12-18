@@ -18,8 +18,8 @@ else
 
 const usage =
     \\Usage
-    \\  buckets push BUCKET [DIR/.] [PATH...]
-    \\  buckets pull BUCKET [DIR/.] [PATH...]
+    \\  buckets push [-j N] BUCKET [DIR/.] [PATH...]
+    \\  buckets pull [-j N] BUCKET [DIR/.] [PATH...]
     \\
     \\BUCKET is NAME on your account or hf://OWNER/NAME.
     \\With no arguments after BUCKET, sync ./NAME with the bucket root.
@@ -34,6 +34,7 @@ const usage =
     \\
     \\Push creates missing buckets privately. Sync keeps destination-only files.
     \\A different size or an mtime gap of at least 1 ms updates even a newer destination.
+    \\  -j N        Limit concurrent Xet requests
     \\  --checksum  Compare contents even when size and time match
     \\  --dry-run   Show changes without writing
     \\  --no-cache  Ignore the file index and Xet caches
@@ -53,6 +54,7 @@ const Options = struct {
     dry: bool = false,
     cache: bool = true,
     checksum: bool = false,
+    jobs: ?usize = null,
 
     fn parseBucket(o: *Options, arg: Str) !void {
         if (mem.cutPrefix(u8, arg, "hf://")) |uri| {
@@ -72,13 +74,20 @@ const Options = struct {
         if (!is_push and !mem.eql(u8, args[0], "pull")) return error.Usage;
         var opts: Options = .{ .push = is_push };
         var literal = false;
-        for (args[1..]) |arg| {
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
             if (literal or !mem.startsWith(u8, arg, "-")) {
                 if (opts.name.len == 0) {
                     try opts.parseBucket(arg);
                 } else try opts.paths.add(io, arena, arg, is_push);
             } else if (mem.eql(u8, arg, "--")) {
                 literal = true;
+            } else if (mem.eql(u8, arg, "-j")) {
+                i += 1;
+                if (i == args.len) return error.Usage;
+                opts.jobs = std.fmt.parseInt(usize, args[i], 10) catch return error.Usage;
+                if (opts.jobs == 0) return error.Usage;
             } else if (mem.eql(u8, arg, "--no-cache")) {
                 opts.cache = false;
             } else if (mem.eql(u8, arg, "--checksum")) {
@@ -188,6 +197,7 @@ fn run(init: std.process.Init) !void {
         .arena = arena,
         .hub = &hub,
         .tree = tree,
+        .jobs = opts.jobs,
         .buffer = try arena.create(Sync.Buffer),
         .index = &index,
         .load_index = !opts.checksum and index.dir != null,
@@ -250,6 +260,22 @@ test "bucket first and explicit root" {
     try std.testing.expectError(error.Usage, Options.parse(std.testing.io, a, &.{ "pull", "--bad" }));
     const old = &.{ "push", "toto", "hf://alice/out" };
     try std.testing.expectError(error.InvalidPath, Options.parse(std.testing.io, a, old));
+}
+
+test "push and pull accept a positive request limit and respect --" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var opt = try Options.parse(io, a, &.{ "pull", "-j", "1", "toto", "--", "-j" });
+    try std.testing.expectEqual(1, opt.jobs.?);
+    try std.testing.expect(opt.paths.matches("-j"));
+    for ([_]Str{ "0", "-1", "foo", "18446744073709551616" }) |n|
+        try std.testing.expectError(error.Usage, Options.parse(io, a, &.{ "pull", "toto", "-j", n }));
+    try std.testing.expectError(error.Usage, Options.parse(io, a, &.{ "pull", "toto", "-j" }));
+    const push_opts = try Options.parse(io, a, &.{ "push", "toto", "-j", "4" });
+    try std.testing.expectEqual(4, push_opts.jobs.?);
+    try std.testing.expectError(error.Usage, Options.parse(io, a, &.{ "push", "-j", "0", "toto" }));
 }
 
 test "push and pull select paths relative to one leading root" {

@@ -135,7 +135,7 @@ const Download = struct {
         return .skip;
     }
 
-    fn fetch(d: *Download, requests: []const Output, writer: *Io.File.Writer) !void {
+    fn fetch(d: *Download, requests: []const Output) !void {
         if (d.client == null or d.sync.expiring()) {
             if (d.sync.cache and d.cache == null) d.cache = try xet.Cache.init(gpa, d.sync.io, .{});
             const fresh = try d.sync.hub.connect(false);
@@ -143,10 +143,8 @@ const Download = struct {
             d.client = fresh;
             if (d.cache) |*cache| d.client.?.cache = cache;
         }
-        const client = &d.client.?;
-        if (requests.len > 1) return client.downloadManyConcurrent(requests, if (d.cache == null) 8 else 16);
-        const req = requests[0];
-        _ = try client.download(req.id, writer, .{ .window = 16, .base = req.base });
+        const jobs: usize = d.sync.jobs orelse if (requests.len == 1 or d.cache != null) 16 else 8;
+        try d.client.?.downloadManyConcurrent(requests, jobs);
     }
 
     fn restore(d: *Download, batch: []const Want, targets: []Target, more: bool) !void {
@@ -160,7 +158,6 @@ const Download = struct {
         var last: Str = "";
         var dir = d.root;
         var requests: [batch_limit]Output = undefined;
-        var single: ?*Io.File.Writer = null;
         var count: usize = 0;
         for (batch, targets) |want, *target| {
             errdefer std.log.err("cannot restore {f}", .{std.zig.fmtString(want.path)});
@@ -174,12 +171,11 @@ const Download = struct {
             dir = parent.dir;
             last = path;
             if (try target.request(d, want, batch)) |output| {
-                single = &target.writer;
                 requests[count] = output;
                 count += 1;
             }
         }
-        if (single) |writer| try d.fetch(requests[0..count], writer);
+        if (count != 0) try d.fetch(requests[0..count]);
 
         // Check all sizes first. Commits are atomic per file, with no batch rollback.
         for (batch, targets) |want, *target| {
