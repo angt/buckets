@@ -86,6 +86,7 @@ pub fn scanFile(s: *Sync, file: Io.File, size: u64, opts: xet.Scan.Options) !xet
     const buffer: []u8 = if (size <= rewrite_min) s.buffer[0..small_file] else s.buffer;
     var options = opts;
     options.compute = s.budget.compute;
+    if (s.progress) |p| options.progress = &p.local;
     return s.scan.file(s.io, file, size, buffer, options) catch |err| switch (err) {
         error.UnexpectedEndOfFile => error.FileChanged,
         else => err,
@@ -95,6 +96,7 @@ pub fn scanFile(s: *Sync, file: Io.File, size: u64, opts: xet.Scan.Options) !xet
 pub fn connect(s: *Sync, push: bool) !xet.Client {
     var client = try s.hub.connect(push);
     client.budget = &s.budget;
+    if (s.progress) |p| client.stats = &p.stats;
     return client;
 }
 
@@ -145,6 +147,8 @@ test "a truncated local scan fails as a file change" {
     defer file.close(io);
     var sync: Sync = undefined;
     sync.io = io;
+    sync.budget = .{};
+    sync.progress = null;
     sync.buffer = try std.testing.allocator.create(Buffer);
     defer std.testing.allocator.destroy(sync.buffer);
     sync.scan = .{ .allocator = std.testing.allocator };

@@ -35,6 +35,12 @@ serially. The default is 16, or eight for a multi-file pull with
 uploads and deduplication lookups, including after a token refresh.
 Local hashing and Hub metadata operations run independently.
 
+The progress bar measures work including local scans. In wider terminals
+`↑` and `↓` show Xet payload bytes sent or received, and `req` shows
+active Xet requests. Xet reports deduplicated upload bytes and reused
+download bytes as files finish. Compression and retries can also make
+the payload differ from the size of changed files.
+
 Start with `.` or `DIR/.` to set the local root for either command.
 `DIR` can be absolute or start with `../`. Omit the paths to sync the whole
 directory, or select paths relative to that root.

@@ -156,7 +156,7 @@ fn listBucket(hub: *Hub, arena: mem.Allocator, id: Str, opts: *Options) !Hub.Tre
 }
 
 fn run(init: std.process.Init) !void {
-    var io = init.io;
+    const io = init.io;
     const arena = init.arena.allocator();
     const args = (try init.minimal.args.toSlice(arena))[1..];
     if (args.len == 0) return Io.File.stdout().writeStreamingAll(io, usage);
@@ -173,8 +173,8 @@ fn run(init: std.process.Init) !void {
     const origin = mem.trimEnd(u8, endpoint, "/");
     if (!Hub.trusted(origin)) return error.InvalidEndpoint;
     var progress: Progress = .{};
-    if (!opts.dry) io = try progress.start(init, opts.push);
-    errdefer progress.stop(init.io);
+    if (!opts.dry) try progress.start(init, opts.push);
+    errdefer progress.stop(io);
     var hub: Hub = .{
         .http = .{ .allocator = std.heap.smp_allocator, .io = io },
         .origin = origin,
@@ -216,13 +216,19 @@ fn run(init: std.process.Init) !void {
     if (sync.save_index) index.save(io) catch |err|
         std.log.warn("cannot save cache ({s})", .{@errorName(err)});
 
-    progress.stop(init.io);
+    progress.stop(io);
     const prefix = if (opts.dry) "dry run  " else "";
     const action = if (opts.push) "push" else "pull";
     if (progress.elapsed) |elapsed| {
         const mark = if (progress.color == .none) "✓" else "\x1b[1;32m✓\x1b[0m";
-        std.debug.print(" {s} {s} {s}  {d} changed, {d} unchanged  {Bi:.1} in {f}\n", .{
-            mark, action, id, sync.changed, sync.same, sync.bytes, elapsed,
+        const frame = progress.snapshot(opts.push);
+        const direction = if (opts.push) "sent" else "received";
+        var buf: [32]u8 = undefined;
+        const reuse = if (frame.reused == 0) "" else try std.fmt.bufPrint(&buf, " · {Bi:.1} {s}", .{
+            frame.reused, frame.reuseLabel(),
+        });
+        std.debug.print(" {s} {s} {s}  {d} changed, {d} unchanged  {Bi:.1}{s} · {Bi:.1} {s} in {f}\n", .{
+            mark, action, id, sync.changed, sync.same, sync.bytes, reuse, frame.payload, direction, elapsed,
         });
         return;
     }

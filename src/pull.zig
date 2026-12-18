@@ -135,9 +135,8 @@ const Download = struct {
         const id = try s.cached(key) orelse blk: {
             const file = try parent.openFile(s.io, path);
             defer file.close(s.io);
-            const result = try s.scanFile(file, stat.size, .{
-                .progress = if (s.progress) |p| p.scanning(stat.size) else null,
-            });
+            if (s.progress) |p| p.begin(stat.size);
+            const result = try s.scanFile(file, stat.size, .{});
             if (s.progress) |p| p.finish();
             break :blk result.id;
         };
