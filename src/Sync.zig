@@ -14,6 +14,7 @@ hub: *Hub,
 tree: Hub.Tree,
 jobs: ?usize = null,
 buffer: *Buffer,
+scan: xet.Scan = .{ .allocator = gpa },
 index: *Index,
 load_index: bool,
 save_index: bool,
@@ -80,65 +81,12 @@ pub fn skipByTime(s: *Sync, path: Str, local: Io.File.Stat, remote: *const Hub.F
     return true;
 }
 
-const Output = union(enum) {
-    discard,
-    copy: *Io.Writer,
-    // Chunks borrow the buffer only when it holds the entire file.
-    chunks: *std.ArrayList(xet.chunker.Chunk),
-    nodes: *std.ArrayList(xet.hash.Node),
-};
-
-pub const max_nodes = 128 * 1024;
-
-fn record(tree: *xet.hash.Aggregator, output: Output, chunk: xet.chunker.Chunk) !void {
-    const node: xet.hash.Node = .{ .hash = chunk.hash, .size = chunk.data.len };
-    try tree.add(node);
-    switch (output) {
-        .discard, .copy => {},
-        .chunks => |list| try list.append(gpa, chunk),
-        // Keep one extra node to distinguish an exact fit from a truncated scan.
-        .nodes => |list| if (list.items.len <= max_nodes) try list.append(gpa, node),
-    }
-}
-
-pub fn hashFile(s: *Sync, file: Io.File, size: u64, output: Output) !Hash {
-    std.debug.assert(output != .chunks or size <= small_file);
-    var chunker: xet.chunker.Chunker = .init();
-    defer chunker.deinit(gpa);
-    var tree: xet.hash.Aggregator = .{};
-
-    // Keep single-buffer files intact for borrowed chunks. Otherwise read ahead
-    // into the other half while hashing this one.
+pub fn scanFile(s: *Sync, file: Io.File, size: u64, opts: xet.Scan.Options) !xet.Scan.Result {
     const buffer: []u8 = if (size <= rewrite_min) s.buffer[0..small_file] else s.buffer;
-    const block = if (size <= buffer.len) buffer.len else buffer.len / 2;
-    var part = buffer[0..@min(size, block)];
-    var spare = buffer[block..];
-    if (try file.readPositionalAll(s.io, part, 0) != part.len) return error.FileChanged;
-
-    var offset: u64 = 0;
-    while (part.len != 0) {
-        offset += part.len;
-        const next = spare[0..@min(size - offset, spare.len)];
-        var read = if (next.len != 0) s.io.async(Io.File.readPositionalAll, .{ file, s.io, next, offset }) else null;
-        errdefer if (read) |*job| {
-            _ = job.cancel(s.io) catch {};
-        };
-
-        if (output == .copy) try output.copy.writeAll(part);
-        var it: xet.chunker.Iterator = .{ .io = s.io, .input = part, .final = offset == size };
-        while (try it.next(&chunker, gpa)) |chunk|
-            try record(&tree, output, chunk);
-        if (output == .discard) if (s.progress) |p| p.scanned(part.len);
-
-        if (read) |*job| {
-            if (try job.await(s.io) != next.len) return error.FileChanged;
-        }
-        spare = part;
-        part = next;
-    }
-    if ((try chunker.finish(gpa)).chunk) |chunk|
-        try record(&tree, output, chunk);
-    return tree.fileHash();
+    return s.scan.file(s.io, file, size, buffer, opts) catch |err| switch (err) {
+        error.UnexpectedEndOfFile => error.FileChanged,
+        else => err,
+    };
 }
 
 pub fn expiring(s: *Sync) bool {
@@ -180,16 +128,17 @@ test "a time match keeps the remote prefix and the verified local ID" {
     try std.testing.expectEqual(head, index.get(prefixKey(remote.id)) orelse return error.MissingPrefix);
 }
 
-test "an indexed scan distinguishes an exact fit from overflow" {
-    var nodes: std.ArrayList(xet.hash.Node) = .empty;
-    defer nodes.deinit(gpa);
-    try nodes.ensureTotalCapacity(gpa, max_nodes + 1);
-    try nodes.resize(gpa, max_nodes - 1);
-
-    var tree: xet.hash.Aggregator = .{};
-    const chunk: xet.chunker.Chunk = .{ .data = "x", .hash = xet.hash.data("x") };
-    for ([_]usize{ max_nodes, max_nodes + 1, max_nodes + 1 }) |expected| {
-        try record(&tree, .{ .nodes = &nodes }, chunk);
-        try std.testing.expectEqual(expected, nodes.items.len);
-    }
+test "a truncated local scan fails as a file change" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "source", .{ .read = true });
+    defer file.close(io);
+    var sync: Sync = undefined;
+    sync.io = io;
+    sync.buffer = try std.testing.allocator.create(Buffer);
+    defer std.testing.allocator.destroy(sync.buffer);
+    sync.scan = .{ .allocator = std.testing.allocator };
+    defer sync.scan.deinit();
+    try std.testing.expectError(error.FileChanged, sync.scanFile(file, 12, .{}));
 }

@@ -43,10 +43,10 @@ pub fn finish(p: *Progress) void {
     position.store(p.completed, .monotonic);
 }
 
-// Local checksum comparisons have no output writes to observe.
-pub fn scanned(p: *Progress, n: usize) void {
-    p.limit.store(p.completed +| n, .monotonic);
-    p.finish();
+// A local pull comparison hashes input without writing an output file.
+pub fn scanning(p: *Progress, size: u64) *Counter {
+    p.begin(size);
+    return &position;
 }
 
 pub fn start(p: *Progress, init: std.process.Init, push: bool) !Io {
@@ -321,7 +321,8 @@ fn draw(w: *Io.Writer, width: usize, push: bool, color: Color, tick: usize, done
 test "progress counts completed work once across scan and transfer" {
     var p: Progress = .{};
     defer position.store(0, .monotonic);
-    p.scanned(6);
+    _ = p.scanning(6).fetchAdd(6, .monotonic);
+    p.finish();
     try std.testing.expectEqual(6, position.load(.monotonic));
     p.begin(8);
     position.store(18, .monotonic); // Repeated reads.

@@ -210,6 +210,7 @@ fn run(init: std.process.Init) !void {
         .cache = opts.cache,
         .checksum = opts.checksum,
     };
+    defer sync.scan.deinit();
     if (opts.push) try push.run(&sync, root.?, sources) else try pull.run(&sync, root);
     if (sync.save_index) index.save(io) catch |err|
         std.log.warn("cannot save cache ({s})", .{@errorName(err)});

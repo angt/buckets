@@ -14,7 +14,7 @@ const probe_min = 256 << 10;
 const prefix_batch = 8;
 const sample_size = 4096;
 const small_file = Sync.small_file;
-const prefix_size = 128 << 10; // One maximum-sized Xet chunk.
+const prefix_size = xet.Scan.max_chunk_size;
 
 const Pending = struct {
     path: Str,
@@ -71,50 +71,7 @@ fn readPart(io: Io, file: Io.File, offset: u64, size: u64, buffer: []u8) !Str {
     return data;
 }
 
-// A contiguous file prefix. All chunks borrow the same upload buffer.
-const Prefix = struct {
-    chunks: []const xet.chunker.Chunk,
-    tail: Str,
-    len: usize,
-
-    fn hash(io: Io, arena: std.mem.Allocator, data: Str, final: bool) anyerror!Prefix {
-        var chunker: xet.chunker.Chunker = .init();
-        defer chunker.deinit(gpa);
-        var it: xet.chunker.Iterator = .{ .io = io, .input = data, .final = final };
-        var chunks: std.ArrayList(xet.chunker.Chunk) = .empty;
-        var used: usize = 0;
-        while (try it.next(&chunker, gpa)) |chunk| {
-            try chunks.append(arena, chunk);
-            used += chunk.data.len;
-        }
-        return .{ .chunks = chunks.items, .tail = data[used..], .len = data.len };
-    }
-
-    fn upload(prefix: Prefix, scan: *Scan, parent: Parent, item: Pending, fallback: ?Hash) !Hash {
-        const s = scan.sync;
-        const io = s.io;
-        const session = try scan.upload.getSession(s, item.size);
-        session.fallback_chunk = fallback;
-        defer session.fallback_chunk = null;
-        if (prefix.len == item.size) {
-            try item.check(try parent.stat(io, item.path));
-            return (try session.addChunks(prefix.chunks)).file_hash;
-        }
-
-        // Resume at the unfinished chunk without reading the prefix twice.
-        const file = try parent.openFile(io, item.path);
-        defer file.close(io);
-        try item.check(try file.stat(io));
-        var reader = file.reader(io, &.{});
-        try reader.seekTo(prefix.len);
-        var rest = reader.interface.limited(.limited64(item.size - prefix.len), &.{});
-        const result = session.addPrefixed(&rest.interface, prefix.chunks, prefix.tail) catch |err|
-            return reader.err orelse err;
-        if (result.size != item.size) return error.FileChanged;
-        try item.check(try file.stat(io));
-        return result.file_hash;
-    }
-};
+const Prefix = xet.Scan.Prefix;
 
 const Scan = struct {
     sync: *Sync,
@@ -195,6 +152,31 @@ const Scan = struct {
 
     const Prepared = struct { prefix: Prefix, fallback: ?Hash };
 
+    fn uploadPrefix(scan: *Scan, prefix: Prefix, parent: Parent, item: Pending, fallback: ?Hash) !Hash {
+        const s = scan.sync;
+        const io = s.io;
+        const session = try scan.upload.getSession(s, item.size);
+        session.fallback_chunk = fallback;
+        defer session.fallback_chunk = null;
+        if (prefix.len == item.size) {
+            try item.check(try parent.stat(io, item.path));
+            return (try session.addChunks(prefix.chunks)).file_hash;
+        }
+
+        // Resume at the unfinished chunk without reading the prefix twice.
+        const file = try parent.openFile(io, item.path);
+        defer file.close(io);
+        try item.check(try file.stat(io));
+        var reader = file.reader(io, &.{});
+        try reader.seekTo(prefix.len);
+        var rest = reader.interface.limited(.limited64(item.size - prefix.len), &.{});
+        const result = session.addPrefixed(&rest.interface, prefix.chunks, prefix.tail) catch |err|
+            return reader.err orelse err;
+        if (result.size != item.size) return error.FileChanged;
+        try item.check(try file.stat(io));
+        return result.file_hash;
+    }
+
     fn send(scan: *Scan, parent: *Parent, items: []const Pending, prefixes: []const Prefix) !void {
         if (items.len == 0) return;
         const last = prefixes[prefixes.len - 1];
@@ -221,7 +203,7 @@ const Scan = struct {
         const s = scan.sync;
         const arena = scan.scratch.allocator();
         const limit = if (ready == null) buffer.len / items.len else buffer.len;
-        var jobs: [prefix_batch]Io.Future(anyerror!Prefix) = undefined;
+        var jobs: [prefix_batch]Io.Future(std.mem.Allocator.Error!Prefix) = undefined;
         var active: usize = 0;
         errdefer for (jobs[0..active]) |*job| {
             _ = job.cancel(s.io) catch {};
@@ -239,9 +221,9 @@ const Scan = struct {
             const data = try readPart(s.io, file, 0, item.size, dest);
             try item.check(try file.stat(s.io));
             if (ready == null) {
-                jobs[active] = s.io.async(Prefix.hash, .{ s.io, arena, data, data.len == item.size });
+                jobs[active] = s.io.async(xet.Scan.prefix, .{ arena, s.io, data, data.len == item.size });
                 active += 1;
-            } else try prefixes.append(arena, try Prefix.hash(s.io, arena, data, data.len == item.size));
+            } else try prefixes.append(arena, try xet.Scan.prefix(arena, s.io, data, data.len == item.size));
             space = space[data.len..];
         }
         if (active > 0) {
@@ -287,7 +269,7 @@ const Scan = struct {
             if (item.size > Sync.rewrite_min and s.save_index and
                 chunks.len != 0 and chunks[0].data.len >= sample_size)
                 head = xet.hash.data(chunks[0].data[0..sample_size]);
-            break :blk try p.prefix.upload(scan, parent, item, p.fallback);
+            break :blk try scan.uploadPrefix(p.prefix, parent, item, p.fallback);
         } else blk: {
             const file = try parent.openFile(s.io, item.path);
             defer file.close(s.io);
@@ -374,8 +356,6 @@ pub fn run(s: *Sync, root: Io.Dir, selected: []const Source) !void {
 const Upload = struct {
     client: ?xet.Client = null,
     session: ?xet.Client.UploadSession = null,
-    chunks: std.ArrayList(xet.chunker.Chunk) = .empty,
-    nodes: std.ArrayList(xet.hash.Node) = .empty,
     known: xet.hash.Map(void) = .empty,
     sizes: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     batch: Hub.Batch = .{},
@@ -383,8 +363,6 @@ const Upload = struct {
     fn deinit(u: *Upload) void {
         u.closeSession();
         u.batch.deinit();
-        u.chunks.deinit(gpa);
-        u.nodes.deinit(gpa);
         u.known.deinit(gpa);
         u.sizes.deinit(gpa);
     }
@@ -420,20 +398,10 @@ const Upload = struct {
 
     fn fileId(u: *Upload, s: *Sync, file: Io.File, item: Pending, head: ?Hash) !Hash {
         const size = item.size;
-        if (s.dry) return s.hashFile(file, size, .discard);
+        if (s.dry) return (try s.scanFile(file, size, .{})).id;
         const base = item.base();
         if (item.cached != null or (base == null and !u.sizes.contains(size)))
             return u.add(s, file, size);
-
-        // A small scanned file still lives in the buffer. Upload its borrowed
-        // chunks directly if the remote tree has no matching content.
-        if (size <= small_file) {
-            u.chunks.clearRetainingCapacity();
-            const id = try s.hashFile(file, size, .{ .chunks = &u.chunks });
-            if (u.known.contains(id)) return id;
-            const session = try u.getSession(s, size);
-            return (try session.addChunks(u.chunks.items)).file_hash;
-        }
 
         if (base != null and u.canStream(s, item, head)) {
             const session = try u.getSession(s, size);
@@ -442,14 +410,18 @@ const Upload = struct {
                 return result.file_hash;
             }
         }
-        u.nodes.clearRetainingCapacity();
-        const id = try s.hashFile(file, size, .{ .nodes = &u.nodes });
-        if (u.known.contains(id)) return id;
-        if (u.nodes.items.len > Sync.max_nodes) return u.add(s, file, size);
-
-        // Nodes own their hashes. Reuse the scan buffer for missing ranges.
+        // Borrow a resident file or keep a bounded index for positional reuse.
+        const result = try s.scanFile(file, size, .{
+            .retain = if (size <= small_file) .chunks else .{ .nodes = 128 * 1024 },
+        });
+        if (u.known.contains(result.id)) return result.id;
+        if (result.data == .none) return u.add(s, file, size);
         const session = try u.getSession(s, size);
-        return (try session.addIndexedWithBuffer(file, u.nodes.items, base, s.buffer)).file_hash;
+        return switch (result.data) {
+            .chunks => |chunks| (try session.addChunks(chunks)).file_hash,
+            .nodes => |nodes| (try session.addIndexedWithBuffer(file, nodes, base, s.buffer)).file_hash,
+            .none => unreachable,
+        };
     }
 
     fn closeSession(u: *Upload) void {

@@ -135,7 +135,11 @@ const Download = struct {
         const id = try s.cached(key) orelse blk: {
             const file = try parent.openFile(s.io, path);
             defer file.close(s.io);
-            break :blk try s.hashFile(file, stat.size, .discard);
+            const result = try s.scanFile(file, stat.size, .{
+                .progress = if (s.progress) |p| p.scanning(stat.size) else null,
+            });
+            if (s.progress) |p| p.finish();
+            break :blk result.id;
         };
         if (!same_size or !xet.hash.eql(id, remote.id))
             return .{ .download = .{ .key = key, .id = id } };
@@ -249,8 +253,8 @@ const Target = struct {
             defer parent.close(s.io);
             const file = try parent.openFile(s.io, src);
             defer file.close(s.io);
-            const actual = try s.hashFile(file, size, .{ .copy = writer });
-            if (xet.hash.eql(actual, id)) return null;
+            const actual = try s.scanFile(file, size, .{ .writer = writer });
+            if (xet.hash.eql(actual.id, id)) return null;
             _ = d.known.remove(id);
             try t.writer.seekTo(0);
         }
