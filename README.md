@@ -31,9 +31,9 @@ buckets pull -j 4 hf://alice/models config.json weights
 
 Use `-j N` to limit concurrent Xet requests. With `-j 1` the requests run
 serially. The default is 16, or eight for a multi-file pull with
-`--no-cache`. Push shares the limit across Xorb uploads and deduplication
-lookups. Pull shares it across files and ranges. Local hashing and Hub
-metadata operations run independently.
+`--no-cache`. The command shares one Xet budget across files, ranges,
+uploads and deduplication lookups, including after a token refresh.
+Local hashing and Hub metadata operations run independently.
 
 Start with `.` or `DIR/.` to set the local root for either command.
 `DIR` can be absolute or start with `../`. Omit the paths to sync the whole

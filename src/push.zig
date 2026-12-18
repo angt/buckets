@@ -182,7 +182,7 @@ const Scan = struct {
         const last = prefixes[prefixes.len - 1];
         const fallback = if (items.len > 1 and items[items.len - 1].size >= probe_min and
             last.chunks.len != 0) last.chunks[0].hash else null;
-        const probes = @min(prefix_batch, scan.sync.jobs orelse prefix_batch);
+        const probes = @min(prefix_batch, scan.sync.budget.requests);
         var next: usize = 0;
         for (items, prefixes, 0..) |item, prefix, i| {
             if (i >= next and item.size >= probe_min and scan.upload.lookAhead()) {
@@ -201,12 +201,13 @@ const Scan = struct {
         ready: ?*const std.atomic.Value(bool),
     ) ![]const Prefix {
         const s = scan.sync;
+        const compute = s.budget.compute orelse s.io;
         const arena = scan.scratch.allocator();
         const limit = if (ready == null) buffer.len / items.len else buffer.len;
         var jobs: [prefix_batch]Io.Future(std.mem.Allocator.Error!Prefix) = undefined;
         var active: usize = 0;
         errdefer for (jobs[0..active]) |*job| {
-            _ = job.cancel(s.io) catch {};
+            _ = job.cancel(compute) catch {};
         };
         var space = buffer;
         var prefixes: std.ArrayList(Prefix) = .empty;
@@ -221,16 +222,16 @@ const Scan = struct {
             const data = try readPart(s.io, file, 0, item.size, dest);
             try item.check(try file.stat(s.io));
             if (ready == null) {
-                jobs[active] = s.io.async(xet.Scan.prefix, .{ arena, s.io, data, data.len == item.size });
+                jobs[active] = compute.async(xet.Scan.prefix, .{ arena, compute, data, data.len == item.size });
                 active += 1;
-            } else try prefixes.append(arena, try xet.Scan.prefix(arena, s.io, data, data.len == item.size));
+            } else try prefixes.append(arena, try xet.Scan.prefix(arena, compute, data, data.len == item.size));
             space = space[data.len..];
         }
         if (active > 0) {
             try prefixes.resize(arena, active);
             while (active > 0) {
                 active -= 1;
-                prefixes.items[active] = try jobs[active].await(s.io);
+                prefixes.items[active] = try jobs[active].await(compute);
             }
         }
         return prefixes.items;
@@ -470,11 +471,10 @@ const Upload = struct {
             try u.flush(s.hub, true);
             u.closeSession();
         }
-        u.client = try s.hub.connect(true);
+        u.client = try s.connect(true);
         u.client.?.shard_cache = s.index.dir;
         u.session = try u.client.?.uploadSession(gpa, .{
             .pack = .{ .sha256 = false },
-            .limits = .{ .max_requests = s.jobs orelse 16 },
         });
         u.session.?.retain_results = false;
         u.session.?.before_upload = .{ .context = &u.batch, .call = waitBatch };

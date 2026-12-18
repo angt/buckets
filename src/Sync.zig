@@ -12,7 +12,8 @@ io: Io,
 arena: std.mem.Allocator,
 hub: *Hub,
 tree: Hub.Tree,
-jobs: ?usize = null,
+budget: xet.Budget = .{},
+batch_jobs: ?usize = null,
 buffer: *Buffer,
 scan: xet.Scan = .{ .allocator = gpa },
 index: *Index,
@@ -83,10 +84,18 @@ pub fn skipByTime(s: *Sync, path: Str, local: Io.File.Stat, remote: *const Hub.F
 
 pub fn scanFile(s: *Sync, file: Io.File, size: u64, opts: xet.Scan.Options) !xet.Scan.Result {
     const buffer: []u8 = if (size <= rewrite_min) s.buffer[0..small_file] else s.buffer;
-    return s.scan.file(s.io, file, size, buffer, opts) catch |err| switch (err) {
+    var options = opts;
+    options.compute = s.budget.compute;
+    return s.scan.file(s.io, file, size, buffer, options) catch |err| switch (err) {
         error.UnexpectedEndOfFile => error.FileChanged,
         else => err,
     };
+}
+
+pub fn connect(s: *Sync, push: bool) !xet.Client {
+    var client = try s.hub.connect(push);
+    client.budget = &s.budget;
+    return client;
 }
 
 pub fn expiring(s: *Sync) bool {

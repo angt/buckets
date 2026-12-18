@@ -151,13 +151,12 @@ const Download = struct {
     fn fetch(d: *Download, requests: []const Output) !void {
         if (d.client == null or d.sync.expiring()) {
             if (d.sync.cache and d.cache == null) d.cache = try xet.Cache.init(gpa, d.sync.io, .{});
-            const fresh = try d.sync.hub.connect(false);
+            const fresh = try d.sync.connect(false);
             if (d.client) |*client| client.deinit();
             d.client = fresh;
             if (d.cache) |*cache| d.client.?.cache = cache;
         }
-        const jobs: usize = d.sync.jobs orelse if (requests.len == 1 or d.cache != null) 16 else 8;
-        try d.client.?.downloadManyConcurrent(requests, jobs);
+        try d.client.?.downloadManyConcurrent(requests, if (requests.len > 1) d.sync.batch_jobs else null);
     }
 
     fn restore(d: *Download, batch: []const Want, targets: []Target, more: bool) !void {
