@@ -34,12 +34,11 @@ const usage =
     \\  buckets pull toto backup/. models config.json
     \\
     \\Push creates missing buckets privately. Sync keeps destination-only files.
-    \\A different size or an mtime gap of at least 1 ms updates even a newer destination.
+    \\
     \\  -j N        Limit concurrent Xet requests
     \\  --checksum  Compare contents even when size and time match
     \\  --dry-run   Show changes without writing
     \\  --no-cache  Ignore the file index and Xet caches
-    \\  --          End options
     \\  -h, --help  Print this help
     \\
     \\Set HF_TOKEN or use hf auth login. Public pulls accept an explicit
