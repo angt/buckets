@@ -65,9 +65,9 @@ pub fn sources(io: Io, arena: std.mem.Allocator, root: Io.Dir, paths: *const Pat
     return list[0..n];
 }
 
-fn readPart(io: Io, file: Io.File, offset: u64, size: u64, buffer: []u8) !Str {
-    const data = buffer[0..@min(size - offset, buffer.len)];
-    if (try file.readPositionalAll(io, data, offset) != data.len) return error.FileChanged;
+fn readHead(io: Io, file: Io.File, size: u64, buffer: []u8) !Str {
+    const data = buffer[0..@min(size, buffer.len)];
+    if (try file.readPositionalAll(io, data, 0) != data.len) return error.FileChanged;
     return data;
 }
 
@@ -219,7 +219,7 @@ const Scan = struct {
             const file = try parent.openFile(s.io, item.path);
             defer file.close(s.io);
             const dest = space[0..@min(limit, space.len)];
-            const data = try readPart(s.io, file, 0, item.size, dest);
+            const data = try readHead(s.io, file, item.size, dest);
             try item.check(try file.stat(s.io));
             if (ready == null) {
                 jobs[active] = compute.io.async(xet.Scan.prefix, .{ arena, compute, data, data.len == item.size });
@@ -275,8 +275,9 @@ const Scan = struct {
             const file = try parent.openFile(s.io, item.path);
             defer file.close(s.io);
             if (!s.dry and item.size > Sync.rewrite_min and (s.save_index or s.index.old.count() != 0))
-                head = xet.hash.data(try readPart(s.io, file, 0, item.size, s.buffer[0..sample_size]));
-            const id = try u.fileId(s, file, item, head);
+                head = xet.hash.data(try readHead(s.io, file, item.size, s.buffer[0..sample_size]));
+            const id = u.fileId(s, file, item, head) catch |err|
+                return if (err == error.UnexpectedEndOfFile) error.FileChanged else err;
             try item.check(try file.stat(s.io));
             break :blk id;
         };
@@ -401,28 +402,21 @@ const Upload = struct {
         const size = item.size;
         if (s.dry) return (try s.scanFile(file, size, .{})).id;
         const base = item.base();
-        if (item.cached != null or (base == null and !u.sizes.contains(size)))
-            return u.add(s, file, size);
-
-        if (base != null and u.canStream(s, item, head)) {
-            const session = try u.getSession(s, size);
-            if (try session.tryStream(file, size, base)) |result| {
-                if (result.size != size) return error.FileChanged;
-                return result.file_hash;
-            }
+        var data: xet.Scan.Data = .none;
+        if (item.cached == null and (base != null or u.sizes.contains(size))) {
+            if (base) |previous| if (u.canStream(s, item, head)) {
+                const session = try u.getSession(s, size);
+                if (try session.tryRewrite(file, size, previous, s.buffer)) |result| return result.file_hash;
+            };
+            const result = try s.scanFile(file, size, .{
+                .retain = if (size <= small_file) .chunks else .{ .nodes = 128 * 1024 },
+            });
+            if (u.known.contains(result.id)) return result.id;
+            data = result.data;
         }
-        // Borrow a resident file or keep a bounded index for positional reuse.
-        const result = try s.scanFile(file, size, .{
-            .retain = if (size <= small_file) .chunks else .{ .nodes = 128 * 1024 },
-        });
-        if (u.known.contains(result.id)) return result.id;
-        if (result.data == .none) return u.add(s, file, size);
         const session = try u.getSession(s, size);
-        return switch (result.data) {
-            .chunks => |chunks| (try session.addChunks(chunks)).file_hash,
-            .nodes => |nodes| (try session.addIndexedWithBuffer(file, nodes, base, s.buffer)).file_hash,
-            .none => unreachable,
-        };
+        const result = try session.addFile(file, .{ .size = size, .data = data, .base = base, .scratch = s.buffer });
+        return result.file_hash;
     }
 
     fn closeSession(u: *Upload) void {
@@ -480,21 +474,6 @@ const Upload = struct {
         u.session.?.before_upload = .{ .context = &u.batch, .call = waitBatch };
         return &u.session.?;
     }
-
-    fn add(u: *Upload, s: *Sync, file: Io.File, size: u64) !Hash {
-        const session = try u.getSession(s, size);
-        if (size <= small_file) {
-            const data = try readPart(s.io, file, 0, size, s.buffer);
-            return (try session.addBytes(data)).file_hash;
-        }
-        const result = try session.tryStream(file, size, null) orelse blk: {
-            // Xet reads directly into its own buffer.
-            var reader = file.reader(s.io, &.{});
-            break :blk try session.addFile(&reader.interface);
-        };
-        if (result.size != size) return error.FileChanged;
-        return result.file_hash;
-    }
 };
 
 test "rewrite selection preserves copies, checksum comparisons and timestamp changes" {
@@ -534,7 +513,7 @@ test "rewrite selection preserves copies, checksum comparisons and timestamp cha
     try std.testing.expect(!u.canStream(&s, item, changed));
 }
 
-test "Upload.add rejects truncation in tryStream and addFile" {
+test "local uploads reject truncation before publishing a bucket entry" {
     const io = std.testing.io;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -547,11 +526,15 @@ test "Upload.add rejects truncation in tryStream and addFile" {
     var s: Sync = undefined;
     s.io = io;
     s.hub = &hub;
-    for ([_]u64{ 4 << 20, 8 << 20 }) |size| {
+    s.dry = false;
+    s.buffer = try a.create(Sync.Buffer);
+    defer a.destroy(s.buffer);
+    for ([_]u64{ 1, 4 << 20, 8 << 20 }) |size| {
         var u: Upload = .{};
         defer u.deinit();
         u.client = try xet.Client.init(a, io, "", "");
         u.session = try u.client.?.uploadSession(a, .{});
-        try std.testing.expectError(error.FileChanged, u.add(&s, file, size));
+        const item: Pending = .{ .path = "empty", .name = "empty", .key = @splat(1), .mtime = 1, .size = size, .cached = null, .remote = null };
+        try std.testing.expectError(error.UnexpectedEndOfFile, u.fileId(&s, file, item, null));
     }
 }
