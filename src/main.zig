@@ -19,35 +19,35 @@ pub const std_options: std.Options = .{
 
 const usage =
     \\Usage
-    \\  buckets push [-j N] BUCKET [DIR/.] [PATH...]
-    \\  buckets pull [-j N] BUCKET [DIR/.] [PATH...]
+    \\  buckets [OPTIONS] push BUCKET [PATH...]  Upload local files
+    \\  buckets [OPTIONS] pull BUCKET [PATH...]  Download bucket files
     \\
-    \\BUCKET is NAME on your account or hf://OWNER/NAME.
-    \\With no arguments after BUCKET, sync ./NAME with the bucket root.
-    \\Use . or DIR/. first to choose the local root. DIR can be absolute or
-    \\start with ../. All following paths are relative to that root.
-    \\Without a root, paths are relative to the current directory.
-    \\On push, absolute and ../ sources use their basename. .. selects the parent.
-    \\
-    \\  buckets push toto-test toto/.
-    \\  buckets push toto backup/. models config.json
-    \\  buckets pull toto backup/. models config.json
-    \\
-    \\Push creates missing buckets privately. Sync keeps destination-only files.
-    \\
+    \\Options
     \\  -j N        Limit concurrent Xet requests
     \\  --checksum  Compare contents even when size and time match
     \\  --dry-run   Show changes without writing
     \\  --no-cache  Ignore the file index and Xet caches
     \\  -h, --help  Print this help
     \\
+    \\BUCKET is NAME on your account or hf://OWNER/NAME.
+    \\With no paths, sync ./NAME with the bucket root.
+    \\Paths are relative to the current directory. Use . or DIR/. first to
+    \\set the local root. With no further paths, sync the whole directory.
+    \\On push, absolute and ../ sources use their basename. .. selects the parent.
+    \\Use -- before paths starting with -.
+    \\
+    \\  buckets push models backup             Keep backup/ in the bucket
+    \\  buckets push models backup/.           Upload the contents of backup/
+    \\  buckets pull models backup/. weights   Download weights into backup/
+    \\
+    \\Push creates missing buckets privately. Sync keeps destination-only files.
     \\Set HF_TOKEN or use hf auth login. Public pulls accept an explicit
     \\hf://OWNER/NAME or hf://buckets/OWNER/NAME without a token.
     \\
 ;
 
 const Options = struct {
-    push: bool,
+    push: bool = false,
     name: Str = "",
     owner: ?Str = null,
     paths: Paths = .{},
@@ -68,22 +68,23 @@ const Options = struct {
         if (!Hub.validName(o.name)) return error.InvalidBucket;
     }
 
+    fn isHelp(arg: Str) bool {
+        return mem.eql(u8, arg, "--help") or mem.eql(u8, arg, "-h");
+    }
+
     fn parse(io: Io, arena: mem.Allocator, args: []const Str) !Options {
-        if (args.len == 0) return error.Usage;
-        const is_push = mem.eql(u8, args[0], "push");
-        if (!is_push and !mem.eql(u8, args[0], "pull")) return error.Usage;
-        var opts: Options = .{ .push = is_push };
-        var literal = false;
-        var i: usize = 1;
+        if (args.len == 0) return error.Help;
+        var opts: Options = .{};
+        var i: usize = 0;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
-            if (literal or !mem.startsWith(u8, arg, "-")) {
-                if (opts.name.len == 0) {
-                    try opts.parseBucket(arg);
-                } else try opts.paths.add(io, arena, arg, is_push);
-            } else if (mem.eql(u8, arg, "--")) {
-                literal = true;
-            } else if (mem.eql(u8, arg, "-j")) {
+            if (mem.eql(u8, arg, "pull")) break;
+            if (mem.eql(u8, arg, "push")) {
+                opts.push = true;
+                break;
+            }
+            if (isHelp(arg)) return error.Help;
+            if (mem.eql(u8, arg, "-j")) {
                 i += 1;
                 if (i == args.len) return error.Usage;
                 opts.jobs = std.fmt.parseInt(usize, args[i], 10) catch return error.Usage;
@@ -95,10 +96,21 @@ const Options = struct {
             } else if (mem.eql(u8, arg, "--dry-run")) {
                 opts.dry = true;
             } else return error.Usage;
+        } else return error.Usage;
+
+        var literal = false;
+        for (args[i + 1 ..]) |arg| {
+            if (!literal and arg.len > 1 and arg[0] == '-') {
+                if (isHelp(arg)) return error.Help;
+                if (!mem.eql(u8, arg, "--")) return error.Usage;
+                literal = true;
+            } else if (opts.name.len == 0) {
+                try opts.parseBucket(arg);
+            } else try opts.paths.add(io, arena, arg, opts.push);
         }
         if (opts.name.len == 0) return error.Usage;
         // Push checks every explicit source before dropping redundant descendants.
-        if (!is_push) try opts.paths.prune();
+        if (!opts.push) try opts.paths.prune();
         return opts;
     }
 };
@@ -159,13 +171,10 @@ fn run(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = (try init.minimal.args.toSlice(arena))[1..];
-    if (args.len == 0) return Io.File.stdout().writeStreamingAll(io, usage);
-    for (args) |arg| {
-        if (mem.eql(u8, arg, "--")) break;
-        if (mem.eql(u8, arg, "--help") or mem.eql(u8, arg, "-h"))
-            return Io.File.stdout().writeStreamingAll(io, usage);
-    }
-    var opts = try Options.parse(io, arena, args);
+    var opts = Options.parse(io, arena, args) catch |err| switch (err) {
+        error.Help => return Io.File.stdout().writeStreamingAll(io, usage),
+        else => return err,
+    };
     const partial = opts.paths.items.count() != 0;
     const local = opts.paths.resolve(opts.name);
 
@@ -268,7 +277,7 @@ test "bucket first and explicit root" {
     try std.testing.expectEqualStrings("toto", opt.paths.resolve(opt.name));
     try std.testing.expect(opt.owner == null and !opt.push and !opt.checksum);
     for ([_]Str{ "hf://alice/toto", "hf://buckets/alice/toto/" }) |uri| {
-        const args = &.{ "push", "--no-cache", uri, "./out/.", "--checksum" };
+        const args = &.{ "--no-cache", "--checksum", "push", uri, "./out/." };
         const p = try Options.parse(std.testing.io, a, args);
         try std.testing.expectEqualStrings("alice", p.owner.?);
         try std.testing.expectEqualStrings("toto", p.name);
@@ -287,15 +296,29 @@ test "push and pull accept a positive request limit and respect --" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var opt = try Options.parse(io, a, &.{ "pull", "-j", "1", "toto", "--", "-j" });
+    var opt = try Options.parse(io, a, &.{ "-j", "1", "pull", "toto", "--", "-j" });
     try std.testing.expectEqual(1, opt.jobs.?);
     try std.testing.expect(opt.paths.matches("-j"));
     for ([_]Str{ "0", "-1", "foo", "18446744073709551616" }) |n|
-        try std.testing.expectError(error.Usage, Options.parse(io, a, &.{ "pull", "toto", "-j", n }));
-    try std.testing.expectError(error.Usage, Options.parse(io, a, &.{ "pull", "toto", "-j" }));
-    const push_opts = try Options.parse(io, a, &.{ "push", "toto", "-j", "4" });
+        try std.testing.expectError(error.Usage, Options.parse(io, a, &.{ "-j", n, "pull", "toto" }));
+    try std.testing.expectError(error.Usage, Options.parse(io, a, &.{"-j"}));
+    const push_opts = try Options.parse(io, a, &.{ "-j", "4", "push", "toto" });
     try std.testing.expectEqual(4, push_opts.jobs.?);
-    try std.testing.expectError(error.Usage, Options.parse(io, a, &.{ "push", "-j", "0", "toto" }));
+    try std.testing.expectError(error.Usage, Options.parse(io, a, &.{ "-j", "--help" }));
+}
+
+test "global options end at the command and -- starts literal paths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    for ([_]Str{ "push", "pull" }) |cmd| {
+        const opts = try Options.parse(io, a, &.{ "--dry-run", cmd, "models", "backup/.", "--", "--help" });
+        try std.testing.expect(opts.dry and opts.paths.items.contains("--help"));
+        try std.testing.expectError(error.Help, Options.parse(io, a, &.{ cmd, "--help" }));
+        try std.testing.expectError(error.Usage, Options.parse(io, a, &.{ cmd, "-j", "4", "models" }));
+        try std.testing.expectError(error.Usage, Options.parse(io, a, &.{ cmd, "models", "--dry-run" }));
+    }
 }
 
 test "push and pull select paths relative to one leading root" {
@@ -304,6 +327,13 @@ test "push and pull select paths relative to one leading root" {
     const a = arena.allocator();
     const io = std.testing.io;
     for ([_]Str{ "push", "pull" }) |cmd| {
+        const dir = try Options.parse(io, a, &.{ cmd, "toto", "out" });
+        try std.testing.expectEqualStrings(".", dir.paths.resolve(dir.name));
+        try std.testing.expect(dir.paths.items.contains("out"));
+        const root = try Options.parse(io, a, &.{ cmd, "toto", "out/." });
+        try std.testing.expectEqualStrings("out", root.paths.resolve(root.name));
+        try std.testing.expectEqual(0, root.paths.items.count());
+
         const p = try Options.parse(io, a, &.{ cmd, "toto", "out/.", "dir/file" });
         try std.testing.expectEqualStrings("out", p.paths.resolve(p.name));
         try std.testing.expectEqualStrings("dir/file", p.paths.items.get("dir/file").?.local);
