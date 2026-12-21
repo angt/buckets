@@ -59,7 +59,14 @@ For files on both sides, the source wins even if the destination is newer.
 By default, matching sizes and modification times less than 1 ms apart count
 as unchanged. Use `--checksum` if different contents can share those values.
 
+When files are missing or changed, pull also looks for regular files
+under the destination root, including paths outside a partial selection.
+It skips symlinks and hashes candidates on demand by size. A renamed file
+can satisfy a whole download. A local file matching a complete Xorb can
+supply part of a larger file. Pull verifies reconstructed contents before
+replacing the destination. Use a dedicated root to limit the search.
+
 - `--dry-run` previews changes.
 - `--checksum` compares file contents instead of size and modification time.
-- `--no-cache` disables caching.
+- `--no-cache` disables the file index and decoded cache. Local reuse still works.
 - `--` ends option parsing so you can pass names starting with `-`.

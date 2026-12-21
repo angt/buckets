@@ -15,6 +15,8 @@ const reuse_min = 256 << 10;
 const Local = struct {
     key: Hash,
     id: ?Hash = null,
+    size: u64 = 0,
+    nodes: []const xet.hash.Node = &.{},
 };
 
 const Want = struct {
@@ -71,13 +73,14 @@ pub fn run(s: *Sync, root: ?Io.Dir) !void {
     try d.plan();
     var todo: []const Want = d.todo.items;
     if (todo.len == 0) return;
+    try d.discover(todo);
     if (s.progress) |p| p.total.store(p.completed +| sizeOf(todo), .monotonic);
     const targets = try s.arena.alloc(Target, @min(todo.len, batch_limit));
     while (todo.len != 0) {
         const batch = nextBatch(todo);
         todo = todo[batch.len..];
         if (s.progress) |p| p.begin(sizeOf(batch));
-        try d.restore(batch, targets[0..batch.len], todo.len != 0);
+        try d.restore(batch, targets[0..batch.len], todo.len);
         if (s.progress) |p| p.finish();
     }
 }
@@ -87,12 +90,27 @@ const Download = struct {
     root: Io.Dir,
     todo: std.ArrayList(Want) = .empty,
     known: xet.hash.Map(Str) = .empty,
+    candidates: std.AutoHashMapUnmanaged(u64, *Candidate) = .empty,
+    // Ranges may be requested concurrently. A batch borrows its donors.
+    mutex: Io.Mutex = .init,
+    opened: xet.hash.Map(Io.File) = .empty,
+    pinned: xet.hash.Map(Io.File) = .empty,
+    remaining: xet.hash.Map(usize) = .empty,
+    // Bound node copies across the entire pull, independently of file count.
+    nodes_left: usize = 128 * 1024,
     cache: ?xet.Cache = null,
     client: ?xet.Client = null,
 
     fn deinit(d: *Download) void {
         if (d.client) |*client| client.deinit();
         if (d.cache) |*cache| cache.deinit();
+        d.clearOpened();
+        d.opened.deinit(gpa);
+        var it = d.pinned.valueIterator();
+        while (it.next()) |file| file.close(d.sync.io);
+        d.pinned.deinit(gpa);
+        d.remaining.deinit(gpa);
+        d.candidates.deinit(gpa);
         d.known.deinit(gpa);
         d.todo.deinit(gpa);
     }
@@ -118,6 +136,12 @@ const Download = struct {
         }
     }
 
+    fn keepNodes(d: *Download, data: xet.Scan.Data) ![]const xet.hash.Node {
+        if (data != .nodes) return &.{};
+        d.nodes_left -= data.nodes.len;
+        return d.sync.arena.dupe(xet.hash.Node, data.nodes);
+    }
+
     fn inspect(d: *Download, parent: *Parent, path: Str, remote: *const Hub.File) !Action {
         const s = d.sync;
         const stat = parent.selectStat(s.io, d.root, path) catch |err| switch (err) {
@@ -130,35 +154,214 @@ const Download = struct {
         const key = Index.key(path, stat);
         const same_size = stat.size == remote.size;
         if (!same_size and (s.dry or @min(stat.size, remote.size) < reuse_min))
-            return .{ .download = .{ .key = key } };
+            return .{ .download = .{ .key = key, .size = stat.size } };
 
+        var nodes: []const xet.hash.Node = &.{};
         const id = try s.cached(key) orelse blk: {
             const file = try parent.openFile(s.io, path);
             defer file.close(s.io);
             if (s.progress) |p| p.begin(stat.size);
-            const result = try s.scanFile(file, stat.size, .{});
+            const keep = !s.dry and remote.size >= reuse_min and d.nodes_left != 0;
+            const result = try s.scanFile(file, stat.size, if (keep) .{ .retain = .{ .nodes = d.nodes_left } } else .{});
             if (s.progress) |p| p.finish();
+            if (!xet.hash.eql(result.id, remote.id)) nodes = try d.keepNodes(result.data);
             break :blk result.id;
         };
         if (!same_size or !xet.hash.eql(id, remote.id))
-            return .{ .download = .{ .key = key, .id = id } };
+            return .{ .download = .{ .key = key, .id = id, .nodes = nodes } };
         if (!s.checksum and remote.mtime != null) return .{ .touch = key };
         try s.remember(key, id);
         return .skip;
     }
 
-    fn fetch(d: *Download, requests: []const Output) !void {
+    const Candidate = struct { path: Str, next: ?*Candidate };
+
+    // Optional sources must never make an otherwise valid pull fail.
+    fn optional(err: anyerror) !void {
+        switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => {},
+        }
+    }
+
+    fn offer(d: *Download, path: Str, size: u64) !void {
+        const slot = try d.candidates.getOrPut(gpa, size);
+        const item = try d.sync.arena.create(Candidate);
+        item.* = .{ .path = path, .next = if (slot.found_existing) slot.value_ptr.* else null };
+        slot.value_ptr.* = item;
+    }
+
+    fn discover(d: *Download, todo: []const Want) !void {
+        const s = d.sync;
+        for (todo, 0..) |want, i| {
+            if (todo.len > batch_limit / 2) try d.remaining.put(gpa, want.file.id, i);
+            if (want.local) |local| {
+                if (local.id) |id| {
+                    _ = try d.known.getOrPutValue(gpa, id, want.path);
+                } else if (local.size != 0) try d.offer(want.path, local.size);
+            }
+        }
+        var largest: u64 = 0;
+        for (todo) |want| {
+            if (!d.known.contains(want.file.id)) largest = @max(largest, want.file.size);
+        }
+        if (largest == 0) return;
+
+        // Walk only for unresolved files. Hash a candidate lazily, once, when
+        // a requested file or a reconstruction actually needs this size.
+        var dirs: std.ArrayList(Str) = .empty;
+        defer dirs.deinit(gpa);
+        try dirs.append(gpa, ".");
+        while (dirs.pop()) |name| {
+            const dir = Parent.openRoot(s.io, d.root, name, .iterate) catch |err| {
+                try optional(err);
+                continue;
+            };
+            defer dir.close(s.io);
+            var iter = dir.iterateAssumeFirstIteration();
+            while (iter.next(s.io) catch |err| {
+                try optional(err);
+                break;
+            }) |entry| {
+                if (entry.kind != .file and entry.kind != .directory and entry.kind != .unknown) continue;
+                var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+                const path = if (std.mem.eql(u8, name, ".")) entry.name else std.fmt.bufPrint(&buf, "{s}/{s}", .{ name, entry.name }) catch continue;
+                if (s.tree.contains(path)) continue;
+                const stat = dir.statFile(s.io, entry.name, .{ .follow_symlinks = false }) catch |err| {
+                    try optional(err);
+                    continue;
+                };
+                if (stat.kind == .directory) {
+                    try dirs.append(gpa, try s.arena.dupe(u8, path));
+                } else if (stat.kind == .file and stat.size != 0 and stat.size <= largest) {
+                    try d.offer(try s.arena.dupe(u8, path), stat.size);
+                }
+            }
+        }
+    }
+
+    fn open(d: *Download, path: Str, size: u64) !Io.File {
+        const io = d.sync.io;
+        const parent = try Parent.open(io, d.root, path, false);
+        defer parent.close(io);
+        const stat = try parent.stat(io, path);
+        if (stat.kind != .file or stat.size != size) return error.FileChanged;
+        return parent.openFile(io, path);
+    }
+
+    // Resolve each size bucket once. Never copy a candidate on size alone.
+    fn source(d: *Download, id: Hash, size: u64, out: ?*Target) !?Str {
+        if (d.known.get(id)) |path| return path;
+        const s = d.sync;
+        while (d.candidates.get(size)) |item| {
+            if (item.next) |next| d.candidates.getPtr(size).?.* = next else _ = d.candidates.remove(size);
+            const file = d.open(item.path, size) catch |err| {
+                try optional(err);
+                continue;
+            };
+            var keep = false;
+            defer if (!keep) file.close(s.io);
+            const stat = file.stat(s.io) catch |err| {
+                try optional(err);
+                continue;
+            };
+            const key = Index.key(item.path, stat);
+            const target = if (item.next == null) out else null;
+            const cached = try s.cached(key);
+            // A same-size edit may still contain useful Xorbs. Keep the
+            // original handle and its nodes, never publish its ID to CAS.
+            const salvage = target != null and target.?.base == null and size >= reuse_min and d.nodes_left != 0;
+            const actual = blk: {
+                if (cached) |hit| if (!salvage or xet.hash.eql(hit, id)) break :blk hit;
+                const scan = s.scanFile(file, size, .{
+                    .retain = if (salvage) .{ .nodes = d.nodes_left } else .none,
+                }) catch |err| {
+                    try optional(err);
+                    continue;
+                };
+                if (xet.hash.eql(scan.id, id)) {
+                    if (out) |t| t.copyVerified(s, file, size, item.path, key) catch |err| {
+                        if (err == error.WriteFailed) return err;
+                        try optional(err);
+                        try t.writer.seekTo(0);
+                        continue;
+                    };
+                } else if (scan.data == .nodes) {
+                    target.?.base = .{ .file = file, .nodes = try d.keepNodes(scan.data) };
+                    keep = true;
+                }
+                break :blk scan.id;
+            };
+            if (!s.tree.contains(item.path)) try s.remember(key, actual);
+            _ = try d.known.getOrPutValue(gpa, actual, item.path);
+            if (xet.hash.eql(id, actual)) return item.path;
+        }
+        return null;
+    }
+
+    fn find(raw: *anyopaque, id: Hash, size: u64) !?Io.File {
+        const d: *Download = @ptrCast(@alignCast(raw));
+        const io = d.sync.io;
+        try d.mutex.lock(io);
+        defer d.mutex.unlock(io);
+        if (d.pinned.get(id) orelse d.opened.get(id)) |file| return file;
+        if (d.opened.count() + d.pinned.count() >= batch_limit / 2) return null;
+        const path = try d.source(id, size, null) orelse return null;
+        const file = d.open(path, size) catch |err| {
+            try optional(err);
+            return null;
+        };
+        errdefer file.close(io);
+        try d.opened.put(gpa, id, file);
+        return file;
+    }
+
+    fn clearOpened(d: *Download) void {
+        var it = d.opened.valueIterator();
+        while (it.next()) |file| file.close(d.sync.io);
+        d.opened.clearRetainingCapacity();
+    }
+
+    // Keep an original alive across an atomic replacement only when a
+    // later batch still needs it and no committed copy has taken its place.
+    fn replace(d: *Download, want: Want, done: usize) !void {
+        const local = want.local orelse return;
+        const id = local.id orelse return;
+        const path = d.known.get(id) orelse return;
+        if (!std.mem.eql(u8, path, want.path)) return;
+        _ = d.known.remove(id);
+        const last = d.remaining.get(id) orelse return;
+        if (last < done or d.pinned.contains(id) or d.pinned.count() >= batch_limit / 2) return;
+        const file = d.open(path, d.todo.items[last].file.size) catch |err| return optional(err);
+        errdefer file.close(d.sync.io);
+        try d.pinned.put(gpa, id, file);
+    }
+
+    fn distinct(requests: []const Output) bool {
+        for (requests[1..]) |out| if (!xet.hash.eql(out.id, requests[0].id)) return true;
+        return false;
+    }
+
+    fn fetch(d: *Download, requests: []const Output, more: bool) !void {
         if (d.client == null or d.sync.expiring()) {
-            if (d.sync.cache and d.cache == null) d.cache = try xet.Cache.init(gpa, d.sync.io, .{});
+            // Equal IDs already share a verified stream. Only keep decoded
+            // data when a different file can benefit from it.
+            if (d.sync.cache and d.cache == null and (more or distinct(requests)))
+                d.cache = try xet.Cache.init(gpa, d.sync.io, .{});
             const fresh = try d.sync.connect(false);
             if (d.client) |*client| client.deinit();
             d.client = fresh;
             if (d.cache) |*cache| d.client.?.cache = cache;
         }
+        d.client.?.files = if (d.candidates.count() != 0 or d.known.count() != 0 or d.pinned.count() != 0)
+            .{ .context = d, .find_fn = find }
+        else
+            null;
+        defer d.clearOpened();
         try d.client.?.downloadManyConcurrent(requests, if (requests.len > 1) d.sync.batch_jobs else null);
     }
 
-    fn restore(d: *Download, batch: []const Want, targets: []Target, more: bool) !void {
+    fn restore(d: *Download, batch: []const Want, targets: []Target, remaining: usize) !void {
         const s = d.sync;
         var opened: usize = 0;
         // Close borrowers before the target that owns their directory.
@@ -181,12 +384,12 @@ const Download = struct {
             opened += 1;
             dir = parent.dir;
             last = path;
-            if (try target.request(d, want, batch)) |output| {
+            if (try target.request(d, want)) |output| {
                 requests[count] = output;
                 count += 1;
             }
         }
-        if (count != 0) try d.fetch(requests[0..count]);
+        if (count != 0) try d.fetch(requests[0..count], remaining != 0);
 
         // Check all sizes first. Commits are atomic per file, with no batch rollback.
         for (batch, targets) |want, *target| {
@@ -194,8 +397,10 @@ const Download = struct {
             if (target.writer.logicalPos() != want.file.size) return error.SizeMismatch;
         }
         for (batch, targets) |want, *target| {
+            if (remaining != 0) try d.replace(want, d.todo.items.len - remaining);
             try target.commit(s, want);
-            if (more and want.file.size != 0) try d.known.put(gpa, want.file.id, want.path);
+            if (d.pinned.fetchRemove(want.file.id)) |entry| entry.value.close(s.io);
+            if (remaining != 0 and want.file.size != 0) try d.known.put(gpa, want.file.id, want.path);
         }
     }
 };
@@ -203,7 +408,7 @@ const Download = struct {
 const Target = struct {
     parent: Parent,
     tmp: Io.File.Atomic,
-    base: ?Io.File,
+    base: ?xet.Download.Base,
     writer: Io.File.Writer,
     buffer: [8192]u8,
 
@@ -221,23 +426,21 @@ const Target = struct {
     }
 
     fn close(t: *Target, io: Io) void {
-        if (t.base) |f| f.close(io);
+        if (t.base) |base| base.file.close(io);
         t.tmp.deinit(io);
         t.parent.close(io);
     }
 
-    // Originals in this batch remain readable until every target is ready.
-    // Never keep their paths in the cross-batch index after replacement.
-    fn original(batch: []const Want, id: Hash) ?Str {
-        for (batch) |want| {
-            const local = want.local orelse continue;
-            if (local.id) |old| if (xet.hash.eql(old, id)) return want.path;
-        }
-        return null;
+    // The scan just verified this open file. Check its identity again
+    // after the copy so a concurrent edit cannot silently change the result.
+    fn copyVerified(t: *Target, s: *Sync, file: Io.File, size: u64, path: Str, key: Hash) !void {
+        var reader = file.reader(s.io, &.{});
+        reader.interface.streamExact64(&t.writer.interface, size) catch |err| return reader.err orelse err;
+        if (!xet.hash.eql(key, Index.key(path, try file.stat(s.io)))) return error.FileChanged;
     }
 
     // Empty files and verified local copies need no download.
-    fn request(t: *Target, d: *Download, want: Want, batch: []const Want) !?Output {
+    fn request(t: *Target, d: *Download, want: Want) !?Output {
         const s = d.sync;
         const id = want.file.id;
         const size = want.file.size;
@@ -246,22 +449,40 @@ const Target = struct {
             return null;
         }
         const writer = &t.writer.interface;
-        if (d.known.get(id) orelse original(batch, id)) |src| {
-            const parent = try Parent.open(s.io, d.root, src, false);
-            defer parent.close(s.io);
-            const file = try parent.openFile(s.io, src);
-            defer file.close(s.io);
-            const actual = try s.scanFile(file, size, .{ .writer = writer });
-            if (xet.hash.eql(actual.id, id)) return null;
+        if (want.base()) |previous| t.base = .{
+            .file = try t.parent.openFile(s.io, want.path),
+            .id = previous,
+            .nodes = want.local.?.nodes,
+        };
+        while (true) {
+            const pinned = d.pinned.get(id);
+            const file = pinned orelse blk: {
+                const src = try d.source(id, size, t) orelse break;
+                if (t.writer.logicalPos() == size) return reused(s, size);
+                break :blk d.open(src, size) catch |err| {
+                    try Download.optional(err);
+                    _ = d.known.remove(id);
+                    continue;
+                };
+            };
+            defer if (pinned == null) file.close(s.io);
+            const actual = s.scanFile(file, size, .{ .writer = writer }) catch |err| {
+                if (err == error.WriteFailed) return err;
+                try Download.optional(err);
+                try t.writer.seekTo(0);
+                break;
+            };
+            if (xet.hash.eql(actual.id, id)) return reused(s, size);
+            if (d.pinned.fetchRemove(id)) |entry| entry.value.close(s.io);
             _ = d.known.remove(id);
             try t.writer.seekTo(0);
         }
-        var output: Output = .{ .id = id, .size = size, .writer = writer };
-        if (want.base()) |previous| {
-            t.base = try t.parent.openFile(s.io, want.path);
-            output.base = .{ .file = t.base.?, .id = previous };
-        }
-        return output;
+        return .{ .id = id, .size = size, .writer = writer, .base = t.base };
+    }
+
+    fn reused(s: *Sync, size: u64) ?Output {
+        if (s.progress) |p| _ = p.stats.reused.fetchAdd(size, .monotonic);
+        return null;
     }
 
     fn commit(t: *Target, s: *Sync, want: Want) !void {
@@ -350,4 +571,49 @@ test "pull can swap two files without contacting the CAS" {
     var buf: [4]u8 = undefined;
     for (paths, 0..) |path, i|
         try std.testing.expectEqualStrings(bytes[1 - i], try tmp.dir.readFile(io, path, &buf));
+}
+
+test "pull finds a nested rename and preserves originals across batches without a CAS" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var hub: Hub = .{ .http = .{ .allocator = gpa, .io = io }, .origin = "", .bearer = null };
+    defer hub.http.deinit();
+    var index: Index = .{};
+    var sync: Sync = .{
+        .io = io,
+        .arena = a,
+        .hub = &hub,
+        .tree = .empty,
+        .buffer = try a.create(Sync.Buffer),
+        .index = &index,
+        .load_index = false,
+        .save_index = false,
+        .dry = false,
+        .cache = false,
+        .checksum = true,
+    };
+    defer sync.scan.deinit();
+    try tmp.dir.createDirPath(io, "extra");
+    try tmp.dir.writeFile(io, .{ .sub_path = "extra/other", .data = "rename" });
+    const id = try xet.hash.file(a, &.{.{ .hash = xet.hash.data("rename"), .size = 6 }});
+    try sync.tree.put(a, "new", .{ .id = id, .size = 6, .mtime = null });
+    const n = batch_limit + 1;
+    for (0..n) |i| {
+        const path = try std.fmt.allocPrint(a, "{d}", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = &.{@intCast(i)} });
+        const next = xet.hash.data(&.{@intCast((i + 1) % n)});
+        const wanted = try xet.hash.file(a, &.{.{ .hash = next, .size = 1 }});
+        try sync.tree.put(a, path, .{ .id = wanted, .size = 1, .mtime = null });
+    }
+    try run(&sync, tmp.dir);
+    var buf: [16]u8 = undefined;
+    for ([_]Str{ "extra/other", "new" }) |path|
+        try t.expectEqualStrings("rename", try tmp.dir.readFile(io, path, &buf));
+    for (sync.tree.keys()[1..], 0..) |path, i|
+        try t.expectEqualSlices(u8, &.{@intCast((i + 1) % n)}, try tmp.dir.readFile(io, path, &buf));
 }
