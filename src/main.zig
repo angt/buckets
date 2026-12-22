@@ -211,7 +211,7 @@ fn run(init: std.process.Init) !void {
         .hub = &hub,
         .tree = tree,
         .budget = .{ .requests = opts.jobs orelse 16 },
-        .batch_jobs = if (opts.jobs == null and !opts.cache) 8 else null,
+        .batch_jobs = opts.jobs,
         .buffer = try arena.create(Sync.Buffer),
         .index = &index,
         .load_index = !opts.checksum and index.dir != null,

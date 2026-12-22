@@ -215,7 +215,7 @@ const Scan = struct {
             if (space.len == 0) break;
             if (ready) |done| if (done.load(.monotonic)) break;
             errdefer std.log.err("cannot push {f}", .{std.zig.fmtString(item.path)});
-            try parent.select(s.io, scan.root, item.path);
+            try parent.select(s.io, scan.root, item.path, false);
             const file = try parent.openFile(s.io, item.path);
             defer file.close(s.io);
             const dest = space[0..@min(limit, space.len)];
@@ -242,7 +242,7 @@ const Scan = struct {
         const s = scan.sync;
         const compare = item.needsComparison(s.checksum);
         if (s.dry and !compare) return s.change(item.name, item.size);
-        try parent.select(s.io, scan.root, item.path);
+        try parent.select(s.io, scan.root, item.path, false);
         if (s.progress) |p| p.begin(item.size);
         const id = try scan.resolve(parent.*, item, prepared);
         if (s.progress) |p| p.finish();

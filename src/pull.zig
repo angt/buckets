@@ -45,6 +45,7 @@ fn touch(s: *Sync, parent: Parent, path: Str, remote: *const Hub.File, key: Hash
 }
 
 const batch_limit = 96;
+const small_limit = 4 * batch_limit;
 
 // Files with a local base may need two open files during the transfer.
 fn nextBatch(todo: []const Want) []const Want {
@@ -77,10 +78,14 @@ pub fn run(s: *Sync, root: ?Io.Dir) !void {
     if (s.progress) |p| p.total.store(p.completed +| sizeOf(todo), .monotonic);
     const targets = try s.arena.alloc(Target, @min(todo.len, batch_limit));
     while (todo.len != 0) {
-        const batch = nextBatch(todo);
+        const small = d.smallBatch(todo);
+        const batch = small orelse nextBatch(todo);
         todo = todo[batch.len..];
         if (s.progress) |p| p.begin(sizeOf(batch));
-        try d.restore(batch, targets[0..batch.len], todo.len);
+        if (small != null)
+            try d.restoreSmall(batch, &targets[0], todo.len != 0)
+        else
+            try d.restore(batch, targets[0..batch.len], todo.len);
         if (s.progress) |p| p.finish();
     }
 }
@@ -193,8 +198,7 @@ const Download = struct {
 
     fn discover(d: *Download, todo: []const Want) !void {
         const s = d.sync;
-        for (todo, 0..) |want, i| {
-            if (todo.len > batch_limit / 2) try d.remaining.put(gpa, want.file.id, i);
+        for (todo) |want| {
             if (want.local) |local| {
                 if (local.id) |id| {
                     _ = try d.known.getOrPutValue(gpa, id, want.path);
@@ -202,8 +206,10 @@ const Download = struct {
             }
         }
         var largest: u64 = 0;
-        for (todo) |want| {
-            if (!d.known.contains(want.file.id)) largest = @max(largest, want.file.size);
+        for (todo, 0..) |want, i| {
+            if (d.known.contains(want.file.id)) {
+                if (todo.len > batch_limit / 2) try d.remaining.put(gpa, want.file.id, i);
+            } else largest = @max(largest, want.file.size);
         }
         if (largest == 0) return;
 
@@ -358,7 +364,54 @@ const Download = struct {
         else
             null;
         defer d.clearOpened();
-        try d.client.?.downloadManyConcurrent(requests, if (requests.len > 1) d.sync.batch_jobs else null);
+        const s = d.sync;
+        const jobs: ?usize = if (requests.len == 1) null else if (!s.cache) 8 else if (requests.len > batch_limit) 12 else null;
+        try d.client.?.downloadManyConcurrent(requests, s.batch_jobs orelse jobs);
+    }
+
+    // A donor lookup may need the scan buffer. Only lend it to new files.
+    fn smallBatch(d: *const Download, todo: []const Want) ?[]const Want {
+        if (todo.len < batch_limit or d.candidates.count() != 0) return null;
+        // Only concurrent downloads share equal IDs across the entire group.
+        const limit: usize = if (d.sync.budget.requests == 1) batch_limit else small_limit;
+        var left: u64 = Sync.small_file;
+        var n: usize = 0;
+        for (todo[0..@min(todo.len, limit)]) |want| {
+            const file = want.file;
+            if (want.local != null or file.size == 0 or file.size > left or
+                d.known.contains(file.id) or d.pinned.contains(file.id)) break;
+            left -= file.size;
+            n += 1;
+        }
+        return if (n >= batch_limit) todo[0..n] else null;
+    }
+
+    // Verify the whole batch before opening one destination at a time.
+    fn restoreSmall(d: *Download, batch: []const Want, target: *Target, more: bool) !void {
+        const s = d.sync;
+        var scratch = std.heap.FixedBufferAllocator.init(s.buffer);
+        const a = scratch.allocator();
+        const writers = try a.alloc(Io.Writer, batch.len);
+        const requests = try a.alloc(Output, batch.len);
+        for (batch, writers, requests) |want, *w, *out| {
+            const file = want.file;
+            w.* = .fixed(try a.alloc(u8, @intCast(file.size)));
+            out.* = .{ .id = file.id, .size = file.size, .writer = w };
+        }
+        try d.fetch(requests, more);
+        for (writers) |w| if (w.end != w.buffer.len) return error.SizeMismatch;
+
+        var parent = Parent{ .dir = d.root };
+        defer parent.close(s.io);
+        for (batch, writers) |want, w| {
+            errdefer std.log.err("cannot restore {f}", .{std.zig.fmtString(want.path)});
+            try parent.select(s.io, d.root, want.path, true);
+            try target.open(s.io, .{ .dir = parent.dir }, want);
+            defer target.close(s.io);
+            try target.tmp.file.writeStreamingAll(s.io, w.buffer);
+            try target.commit(s, want);
+            if (more) try d.known.put(gpa, want.file.id, want.path);
+        }
     }
 
     fn restore(d: *Download, batch: []const Want, targets: []Target, remaining: usize) !void {
@@ -535,6 +588,35 @@ test "a batch with local bases keeps room for the extra files" {
     todo[0].local = .{ .key = file.id, .id = file.id };
     try expect(batch_limit / 2, nextBatch(&todo).len);
     try expect(1, nextBatch(todo[0..1]).len);
+}
+
+test "small pulls respect the scratch budget and stop before local reuse" {
+    const t = std.testing;
+    var file = Hub.File{ .size = 4096, .id = xet.hash.data("new"), .mtime = null };
+    var todo: [small_limit + 1]Want = @splat(.{ .path = "a", .file = &file, .local = null });
+    var s: Sync = undefined;
+    s.budget = .{ .requests = 16 };
+    var d = Download{ .sync = &s, .root = undefined };
+    defer d.known.deinit(gpa);
+    defer d.candidates.deinit(gpa);
+    const expect = t.expectEqual;
+    try expect(small_limit, d.smallBatch(&todo).?.len);
+    s.budget.requests = 1;
+    try expect(batch_limit, d.smallBatch(&todo).?.len);
+    s.budget.requests = 16;
+    file.size = Sync.small_file / 128;
+    try expect(128, d.smallBatch(&todo).?.len);
+    file.size = std.math.maxInt(u64);
+    try t.expect(d.smallBatch(&todo) == null);
+    file.size = 4096;
+    todo[120].local = .{ .key = file.id };
+    try expect(120, d.smallBatch(&todo).?.len);
+    try d.known.put(gpa, file.id, "existing");
+    try t.expect(d.smallBatch(&todo) == null);
+    d.known.clearRetainingCapacity();
+    var donor = Download.Candidate{ .path = "donor", .next = null };
+    try d.candidates.put(gpa, file.size, &donor);
+    try t.expect(d.smallBatch(&todo) == null);
 }
 
 test "pull can swap two files without contacting the CAS" {

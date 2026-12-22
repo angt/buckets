@@ -40,8 +40,9 @@ buckets pull models ../backup/. config.json weights
 ```
 
 Use `-j N` to limit concurrent Xet requests. With `-j 1` the requests
-run serially. The default is 16, or eight for a multi-file pull with
-`--no-cache`. The command shares one Xet budget across files, ranges,
+run serially. The default is 16. Multi-file pulls use eight requests
+with `--no-cache` or 12 for larger groups of new small files with the
+cache enabled. The command shares one Xet budget across files, ranges,
 uploads and deduplication lookups, including after a token refresh.
 Local hashing and Hub metadata operations run independently.
 

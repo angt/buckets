@@ -62,16 +62,16 @@ fn openDir(io: Io, dir: Io.Dir, name: Str, mode: OpenMode) !Io.Dir {
 }
 
 // Adjacent paths often share a parent after shell expansion or batch sorting.
-pub fn select(p: *Parent, io: Io, root: Io.Dir, path: Str) !void {
+pub fn select(p: *Parent, io: Io, root: Io.Dir, path: Str, create: bool) !void {
     const name = Io.Dir.path.dirname(path) orelse "";
     if (std.mem.eql(u8, p.name, name)) return;
-    const next = try open(io, root, path, false);
+    const next = try open(io, root, path, create);
     p.close(io);
     p.* = next;
 }
 
 pub fn selectStat(p: *Parent, io: Io, root: Io.Dir, path: Str) !Io.File.Stat {
-    try p.select(io, root, path);
+    try p.select(io, root, path, false);
     return p.stat(io, path);
 }
 
