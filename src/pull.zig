@@ -77,6 +77,7 @@ pub fn run(s: *Sync, root: ?Io.Dir) !void {
     try d.discover(todo);
     if (s.progress) |p| p.total.store(p.completed +| sizeOf(todo), .monotonic);
     const targets = try s.arena.alloc(Target, @min(todo.len, batch_limit));
+    const buffers = try s.arena.alloc([8192]u8, targets.len);
     while (todo.len != 0) {
         const small = d.smallBatch(todo);
         const batch = small orelse nextBatch(todo);
@@ -85,7 +86,7 @@ pub fn run(s: *Sync, root: ?Io.Dir) !void {
         if (small != null)
             try d.restoreSmall(batch, &targets[0], todo.len != 0)
         else
-            try d.restore(batch, targets[0..batch.len], todo.len);
+            try d.restore(batch, targets[0..batch.len], buffers[0..batch.len], todo.len);
         if (s.progress) |p| p.finish();
     }
 }
@@ -386,47 +387,45 @@ const Download = struct {
         return if (n >= batch_limit) todo[0..n] else null;
     }
 
-    const Small = struct {
-        writer: Io.Writer,
-        view: ?xet.Cache.View = null,
-
-        fn bytes(file: *const Small) []const u8 {
-            return if (file.view) |v| v.bytes else file.writer.buffered();
-        }
-    };
+    fn bytes(out: Output) []const u8 {
+        if (out.view) |slot| if (slot.*) |view| return view.bytes;
+        return out.writer.buffered();
+    }
 
     // Verify the whole batch before opening one destination at a time.
     fn restoreSmall(d: *Download, batch: []const Want, target: *Target, more: bool) !void {
         const s = d.sync;
         var scratch = std.heap.FixedBufferAllocator.init(s.buffer);
         const a = scratch.allocator();
-        const outputs = try a.alloc(Small, batch.len);
-        const requests = try a.alloc(Output, batch.len);
-        for (batch, outputs, requests) |want, *out, *request| {
-            const file = want.file;
-            out.* = .{ .writer = .fixed(try a.alloc(u8, @intCast(file.size))) };
-            request.* = .{ .id = file.id, .size = file.size, .writer = &out.writer, .view = &out.view };
-        }
-        defer for (outputs) |*out| {
-            if (out.view) |*view| view.release();
+        const outputs = try a.alloc(Output, batch.len);
+        const writers = try a.alloc(Io.Writer, batch.len);
+        const views = try a.alloc(?xet.Cache.View, if (s.cache) batch.len else 0);
+        @memset(views, null);
+        defer for (views) |*slot| {
+            if (slot.*) |*view| view.release();
         };
-        try d.fetch(requests, more);
-        for (batch, outputs) |want, *out| if (out.bytes().len != want.file.size) return error.SizeMismatch;
+        for (batch, outputs, writers, 0..) |want, *out, *writer, i| {
+            const file = want.file;
+            writer.* = .fixed(try a.alloc(u8, @intCast(file.size)));
+            out.* = .{ .id = file.id, .size = file.size, .writer = writer, .view = if (s.cache) &views[i] else null };
+        }
+        try d.fetch(outputs, more);
+        for (batch, outputs) |want, out| if (bytes(out).len != want.file.size) return error.SizeMismatch;
 
         var parent = Parent{ .dir = d.root };
         defer parent.close(s.io);
-        for (batch, outputs) |want, *out| {
+        for (batch, outputs) |want, out| {
             errdefer std.log.err("cannot restore {f}", .{std.zig.fmtString(want.path)});
             try parent.select(s.io, d.root, want.path, true);
-            try target.open(s.io, .{ .dir = parent.dir }, want);
+            try target.open(s.io, .{ .dir = parent.dir }, want, &.{});
             defer target.close(s.io);
-            try target.tmp.file.writeStreamingAll(s.io, out.bytes());
+            try target.tmp.file.writeStreamingAll(s.io, bytes(out));
             try target.commit(s, want);
             if (more) try d.known.put(gpa, want.file.id, want.path);
         }
     }
 
-    fn restore(d: *Download, batch: []const Want, targets: []Target, remaining: usize) !void {
+    fn restore(d: *Download, batch: []const Want, targets: []Target, buffers: [][8192]u8, remaining: usize) !void {
         const s = d.sync;
         var opened: usize = 0;
         // Close borrowers before the target that owns their directory.
@@ -438,14 +437,14 @@ const Download = struct {
         var dir = d.root;
         var requests: [batch_limit]Output = undefined;
         var count: usize = 0;
-        for (batch, targets) |want, *target| {
+        for (batch, targets, buffers) |want, *target, *buffer| {
             errdefer std.log.err("cannot restore {f}", .{std.zig.fmtString(want.path)});
             const path = Io.Dir.path.dirname(want.path) orelse "";
             const parent: Parent = if (std.mem.eql(u8, path, last))
                 .{ .dir = dir }
             else
                 try Parent.open(s.io, d.root, want.path, true);
-            try target.open(s.io, parent, want);
+            try target.open(s.io, parent, want, buffer);
             opened += 1;
             dir = parent.dir;
             last = path;
@@ -475,9 +474,8 @@ const Target = struct {
     tmp: Io.File.Atomic,
     base: ?xet.Download.Base,
     writer: Io.File.Writer,
-    buffer: [8192]u8,
 
-    fn open(t: *Target, io: Io, parent: Parent, want: Want) !void {
+    fn open(t: *Target, io: Io, parent: Parent, want: Want, buffer: []u8) !void {
         t.base = null;
         t.parent = parent;
         errdefer t.parent.close(io);
@@ -487,7 +485,7 @@ const Target = struct {
             try parent.dir.createFileAtomic(io, name, .{})
         else
             try parent.createReadable(io, name, if (replace) Parent.private_file else .default_file);
-        t.writer = t.tmp.file.writer(io, &t.buffer);
+        t.writer = t.tmp.file.writer(io, buffer);
     }
 
     fn close(t: *Target, io: Io) void {
@@ -573,7 +571,7 @@ test "large pull targets support readback before atomic commit" {
     for ([_]?Local{ null, .{ .key = xet.hash.zero } }) |local| {
         const want = Want{ .path = "model", .file = &file, .local = local };
         var target: Target = undefined;
-        try target.open(io, .{ .dir = tmp.dir }, want);
+        try target.open(io, .{ .dir = tmp.dir }, want, &.{});
         defer target.close(io);
         try std.testing.expectEqual(.positional, target.writer.mode);
         try target.tmp.file.writePositionalAll(io, "x", 0);
