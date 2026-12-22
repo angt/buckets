@@ -486,7 +486,8 @@ const Download = struct {
                 tmp.last = path;
             }
             const sub = std.fmt.hex(@as(u16, @intCast(tmp.first)));
-            const name = try std.mem.concat(a, u8, &.{ &sub, "/", Io.Dir.path.basename(want.path) });
+            const leaf = if (path.len == 0) &std.fmt.hex(@as(u16, @intCast(i))) else Io.Dir.path.basename(want.path);
+            const name = try std.mem.concat(a, u8, &.{ &sub, "/", leaf });
             if (i == tmp.first) try tmp.dir.createDir(tmp.io, &sub, .default_dir);
             const f = tmp.files.addOneAssumeCapacity();
             f.* = .{ .tmp = tmp, .file = want.file, .name = name, .buffer = buf };
