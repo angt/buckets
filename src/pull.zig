@@ -409,14 +409,13 @@ const Download = struct {
         return out.writer.buffered();
     }
 
-    // Keep at most one file open per active writer. The first write is
-    // normally the entire file. A fragmented output falls back to scratch.
+    // A single write normally covers the file. Buffer fragments in the scan scratch.
     const Stage = struct {
-        io: Io,
-        dir: Io.Dir,
-        name: [8]u8,
+        tmp: *const Staging,
+        name: Str,
         file: *const Hub.File,
         buffer: []u8,
+        group: u16 = 0, // length on the first sibling only
         saved: bool = false,
         writer: Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
 
@@ -434,103 +433,136 @@ const Download = struct {
         }
 
         fn save(f: *Stage, data: Str) !void {
-            const file = try f.dir.createFile(f.io, &f.name, .{ .exclusive = true });
-            errdefer f.dir.deleteFile(f.io, &f.name) catch {};
-            defer file.close(f.io);
-            try file.writeStreamingAll(f.io, data);
-            if (f.file.mtime) |mtime| try file.setTimestamps(f.io, .{ .modify_timestamp = .{ .new = mtime } });
+            const io = f.tmp.io;
+            const file = try f.tmp.dir.createFile(io, f.name, .{ .exclusive = true });
+            errdefer f.tmp.dir.deleteFile(io, f.name) catch {};
+            defer file.close(io);
+            try file.writeStreamingAll(io, data);
+            if (f.file.mtime) |mtime| try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = mtime } });
         }
     };
 
-    const StageDir = struct {
-        name: [".buckets-".len + 16]u8,
+    const Staging = struct {
+        io: Io,
         dir: Io.Dir,
+        name: [".buckets-".len + 16]u8,
+        files: std.ArrayList(Stage),
+        first: usize = 0,
+        last: Str = "",
 
-        fn open(tmp: *StageDir, io: Io, root: Io.Dir) !void {
+        fn open(d: *Download, a: std.mem.Allocator, batch: []const Want) !?Staging {
+            // Existing subdirectories may have different permissions or mounts.
+            if (d.sync.cache or d.sync.save_index) return null;
+            if (!d.fresh) for (batch) |want| {
+                if (Io.Dir.path.dirname(want.path) != null) return null;
+            };
+            const io = d.sync.io;
+            const files = try a.alloc(Stage, batch.len);
             var id: u64 = undefined;
             io.random(std.mem.asBytes(&id));
-            tmp.name = (".buckets-" ++ std.fmt.hex(id)).*;
+            const name = (".buckets-" ++ std.fmt.hex(id)).*;
             const mode = if (@hasDecl(Io.Dir.Permissions, "fromMode")) Io.Dir.Permissions.fromMode(0o700) else Io.Dir.Permissions.default_dir;
-            try root.createDir(io, &tmp.name, mode);
-            errdefer root.deleteDir(io, &tmp.name) catch {};
-            tmp.dir = try root.openDir(io, &tmp.name, .{ .follow_symlinks = false });
+            try d.root.createDir(io, &name, mode);
+            errdefer d.root.deleteDir(io, &name) catch {};
+            const dir = try d.root.openDir(io, &name, .{ .follow_symlinks = false });
+            return .{ .io = io, .dir = dir, .name = name, .files = .initBuffer(files) };
         }
 
-        fn close(tmp: *StageDir, io: Io, root: Io.Dir) void {
-            tmp.dir.close(io);
-            root.deleteDir(io, &tmp.name) catch {};
+        fn close(tmp: *Staging, root: Io.Dir) void {
+            while (tmp.files.pop()) |f| {
+                if (f.saved) tmp.dir.deleteFile(tmp.io, f.name) catch {};
+                if (f.group != 0) tmp.dir.deleteDir(tmp.io, Io.Dir.path.dirname(f.name).?) catch {};
+            }
+            tmp.dir.close(tmp.io);
+            root.deleteDir(tmp.io, &tmp.name) catch {};
+        }
+
+        fn writer(tmp: *Staging, a: std.mem.Allocator, want: Want, buf: []u8) !*Io.Writer {
+            const i = tmp.files.items.len;
+            const path = Io.Dir.path.dirname(want.path) orelse "";
+            // Split flat ranges to keep concurrent writers off the same directory.
+            if (i % batch_limit == 0 or !std.mem.eql(u8, path, tmp.last)) {
+                tmp.first = i;
+                tmp.last = path;
+            }
+            const sub = std.fmt.hex(@as(u16, @intCast(tmp.first)));
+            const name = try std.mem.concat(a, u8, &.{ &sub, "/", Io.Dir.path.basename(want.path) });
+            if (i == tmp.first) try tmp.dir.createDir(tmp.io, &sub, .default_dir);
+            const f = tmp.files.addOneAssumeCapacity();
+            f.* = .{ .tmp = tmp, .file = want.file, .name = name, .buffer = buf };
+            tmp.files.items[tmp.first].group += 1;
+            return &f.writer;
+        }
+
+        // Move complete groups in one rename. Merge existing directories file by file.
+        fn publishGroup(tmp: *Staging, d: *Download, parent: *Parent, i: usize, path: Str) !usize {
+            const first = &tmp.files.items[i];
+            if (first.group == 0) return 0;
+            const dest = Io.Dir.path.dirname(path) orelse return 0;
+            const group = tmp.files.items[i..][0..first.group];
+            for (group) |f| if (!f.saved) return 0;
+            try parent.select(tmp.io, d.root, dest, true);
+            tmp.dir.renamePreserve(Io.Dir.path.dirname(first.name).?, parent.dir, Io.Dir.path.basename(dest), tmp.io) catch |err| {
+                try optional(err);
+                return 0;
+            };
+            first.group = 0;
+            for (group) |*f| f.saved = false;
+            return group.len;
         }
     };
-
-    // Existing subdirectories may have different permissions or mount points.
-    fn stageCount(d: *const Download, batch: []const Want) usize {
-        if (d.sync.cache or d.sync.save_index) return 0;
-        if (!d.fresh) for (batch) |want| {
-            if (Io.Dir.path.dirname(want.path) != null) return 0;
-        };
-        return @divCeil(batch.len, batch_limit);
-    }
 
     // Verify the whole batch before publishing any destination.
     fn restoreSmall(d: *Download, batch: []const Want, target: *Target, more: bool) !void {
         const s = d.sync;
-        // Independent groups can create files without locking the same directory.
-        var dirs: [small_limit / batch_limit]StageDir = undefined;
-        var count: usize = 0;
-        defer for (dirs[0..count]) |*tmp| tmp.close(s.io, d.root);
-        for (dirs[0..d.stageCount(batch)]) |*tmp| {
-            tmp.open(s.io, d.root) catch |err| {
-                try optional(err);
-                break;
-            };
-            count += 1;
-        }
-
         var scratch = std.heap.FixedBufferAllocator.init(s.buffer);
         const a = scratch.allocator();
         const outputs = try a.alloc(Output, batch.len);
-        const writers = try a.alloc(Io.Writer, if (count == 0) batch.len else 0);
-        const stages = try a.alloc(Stage, if (count != 0) batch.len else 0);
         const views = try a.alloc(?xet.Cache.View, if (s.cache) batch.len else 0);
         @memset(views, null);
         defer for (views) |*slot| {
             if (slot.*) |*view| view.release();
         };
+
+        var staging = Staging.open(d, a, batch) catch |err| blk: {
+            try optional(err);
+            break :blk null;
+        };
+        defer if (staging) |*tmp| tmp.close(d.root);
+        const writers = try a.alloc(Io.Writer, if (staging == null) batch.len else 0);
+        // Keep the names together, away from the usually untouched payload.
+        var payload = try a.alloc(u8, Sync.small_file);
         for (batch, outputs, 0..) |want, *out, i| {
             const file = want.file;
-            const buf = try a.alloc(u8, @intCast(file.size));
-            const writer = if (count != 0) blk: {
-                stages[i] = .{
-                    .io = s.io,
-                    .dir = dirs[(i / batch_limit) % count].dir,
-                    .name = std.fmt.hex(@as(u32, @intCast(i))),
-                    .file = file,
-                    .buffer = buf,
-                };
-                break :blk &stages[i].writer;
-            } else blk: {
+            const buf = payload[0..@intCast(file.size)];
+            payload = payload[buf.len..];
+            const writer = if (staging) |*tmp| try tmp.writer(a, want, buf) else blk: {
                 writers[i] = .fixed(buf);
                 break :blk &writers[i];
             };
             out.* = .{ .id = file.id, .size = file.size, .writer = writer, .view = if (s.cache) &views[i] else null };
         }
-        defer for (stages) |*f| {
-            if (f.saved) f.dir.deleteFile(s.io, &f.name) catch {};
-        };
         try d.fetch(outputs, more);
+        const files: []Stage = if (staging) |tmp| tmp.files.items else &.{};
         for (batch, outputs, 0..) |want, out, i| {
-            if (count != 0 and stages[i].saved) continue;
+            if (files.len != 0 and files[i].saved) continue;
             if (bytes(out).len != want.file.size) return error.SizeMismatch;
         }
 
         var parent = Parent{ .dir = d.root };
         defer parent.close(s.io);
+        var until: usize = 0;
         for (batch, outputs, 0..) |want, out, i| {
+            if (i < until) continue;
             errdefer std.log.err("cannot restore {f}", .{std.zig.fmtString(want.path)});
+            if (staging) |*tmp| {
+                until = i + try tmp.publishGroup(d, &parent, i, want.path);
+                if (i < until) continue;
+            }
             try parent.select(s.io, d.root, want.path, true);
-            if (count != 0 and stages[i].saved) {
-                const f = &stages[i];
-                try f.dir.renamePreserve(&f.name, parent.dir, Io.Dir.path.basename(want.path), s.io);
+            if (files.len != 0 and files[i].saved) {
+                const f = &files[i];
+                try f.tmp.dir.renamePreserve(f.name, parent.dir, Io.Dir.path.basename(want.path), s.io);
                 f.saved = false;
             } else {
                 try target.open(s.io, .{ .dir = parent.dir }, want, &.{});
@@ -538,8 +570,8 @@ const Download = struct {
                 try target.tmp.file.writeStreamingAll(s.io, bytes(out));
                 try target.commit(s, want);
             }
-            if (more) try d.known.put(gpa, want.file.id, want.path);
         }
+        if (more) for (batch) |want| try d.known.put(gpa, want.file.id, want.path);
     }
 
     fn restore(d: *Download, batch: []const Want, targets: []Target, buffers: [][8192]u8, remaining: usize) !void {
@@ -687,7 +719,8 @@ test "small staging writes a complete file once and buffers fragments" {
     defer tmp.cleanup();
     const file = Hub.File{ .size = 3, .id = xet.hash.zero, .mtime = null };
     var buf: [3]u8 = @splat(0);
-    const slot = Download.Stage{ .io = io, .dir = tmp.dir, .name = "00000000".*, .file = &file, .buffer = &buf };
+    const staging = Download.Staging{ .io = io, .dir = tmp.dir, .name = undefined, .files = .empty };
+    const slot = Download.Stage{ .tmp = &staging, .name = "abc", .file = &file, .buffer = &buf };
     var whole = slot;
     try whole.writer.writeAll("abc");
     try t.expect(whole.saved);
@@ -701,7 +734,7 @@ test "small staging writes a complete file once and buffers fragments" {
     var collision = slot;
     try collision.writer.writeAll("xyz");
     try t.expectEqualStrings("xyz", collision.writer.buffered());
-    try t.expectEqualStrings("abc", try tmp.dir.readFile(io, &slot.name, &buf));
+    try t.expectEqualStrings("abc", try tmp.dir.readFile(io, slot.name, &buf));
 }
 
 test "large pull targets support readback before atomic commit" {
