@@ -386,29 +386,41 @@ const Download = struct {
         return if (n >= batch_limit) todo[0..n] else null;
     }
 
+    const Small = struct {
+        writer: Io.Writer,
+        view: ?xet.Cache.View = null,
+
+        fn bytes(file: *const Small) []const u8 {
+            return if (file.view) |v| v.bytes else file.writer.buffered();
+        }
+    };
+
     // Verify the whole batch before opening one destination at a time.
     fn restoreSmall(d: *Download, batch: []const Want, target: *Target, more: bool) !void {
         const s = d.sync;
         var scratch = std.heap.FixedBufferAllocator.init(s.buffer);
         const a = scratch.allocator();
-        const writers = try a.alloc(Io.Writer, batch.len);
+        const outputs = try a.alloc(Small, batch.len);
         const requests = try a.alloc(Output, batch.len);
-        for (batch, writers, requests) |want, *w, *out| {
+        for (batch, outputs, requests) |want, *out, *request| {
             const file = want.file;
-            w.* = .fixed(try a.alloc(u8, @intCast(file.size)));
-            out.* = .{ .id = file.id, .size = file.size, .writer = w };
+            out.* = .{ .writer = .fixed(try a.alloc(u8, @intCast(file.size))) };
+            request.* = .{ .id = file.id, .size = file.size, .writer = &out.writer, .view = &out.view };
         }
+        defer for (outputs) |*out| {
+            if (out.view) |*view| view.release();
+        };
         try d.fetch(requests, more);
-        for (writers) |w| if (w.end != w.buffer.len) return error.SizeMismatch;
+        for (batch, outputs) |want, *out| if (out.bytes().len != want.file.size) return error.SizeMismatch;
 
         var parent = Parent{ .dir = d.root };
         defer parent.close(s.io);
-        for (batch, writers) |want, w| {
+        for (batch, outputs) |want, *out| {
             errdefer std.log.err("cannot restore {f}", .{std.zig.fmtString(want.path)});
             try parent.select(s.io, d.root, want.path, true);
             try target.open(s.io, .{ .dir = parent.dir }, want);
             defer target.close(s.io);
-            try target.tmp.file.writeStreamingAll(s.io, w.buffer);
+            try target.tmp.file.writeStreamingAll(s.io, out.bytes());
             try target.commit(s, want);
             if (more) try d.known.put(gpa, want.file.id, want.path);
         }
