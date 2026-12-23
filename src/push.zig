@@ -10,7 +10,7 @@ const Index = @import("Index.zig");
 const Str = []const u8;
 const Hash = xet.Hash;
 const gpa = std.heap.smp_allocator;
-const probe_min = 256 << 10;
+const probe_min = (xet.Client.Probes{}).per_file_min;
 const prefix_batch = 8;
 const sample_size = 4096;
 const small_file = Sync.small_file;
@@ -155,7 +155,7 @@ const Scan = struct {
     fn uploadPrefix(scan: *Scan, prefix: Prefix, parent: Parent, item: Pending, fallback: ?Hash) !Hash {
         const s = scan.sync;
         const io = s.io;
-        const session = try scan.upload.getSession(s, item.size);
+        const session = try scan.upload.openSession(s);
         session.fallback_chunk = fallback;
         defer session.fallback_chunk = null;
         if (prefix.len == item.size) {
@@ -405,7 +405,7 @@ const Upload = struct {
         var data: xet.Scan.Data = .none;
         if (item.cached == null and (base != null or u.sizes.contains(size))) {
             if (base) |previous| if (u.canStream(s, item, head)) {
-                const session = try u.getSession(s, size);
+                const session = try u.openSession(s);
                 if (try session.tryRewrite(file, size, previous, s.buffer)) |result| return result.file_hash;
             };
             const result = try s.scanFile(file, size, .{
@@ -414,7 +414,7 @@ const Upload = struct {
             if (u.known.contains(result.id)) return result.id;
             data = result.data;
         }
-        const session = try u.getSession(s, size);
+        const session = try u.openSession(s);
         const result = try session.addFile(file, .{ .size = size, .data = data, .base = base, .scratch = s.buffer });
         return result.file_hash;
     }
@@ -443,14 +443,8 @@ const Upload = struct {
             n += 1;
         }
         if (n < 2) return;
-        const session = try u.getSession(s, items[0].size);
-        try session.prefetchChunks(hashes[0..n]);
-    }
-
-    fn getSession(u: *Upload, s: *Sync, size: u64) !*xet.Client.UploadSession {
         const session = try u.openSession(s);
-        session.probes.first = if (size < probe_min) .adaptive else .per_file;
-        return session;
+        try session.prefetchChunks(hashes[0..n]);
     }
 
     // A file can fill an Xorb before the next explicit flush.
