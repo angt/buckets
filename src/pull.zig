@@ -288,11 +288,88 @@ const Download = struct {
         return parent.openFile(io, path);
     }
 
+    const Probe = struct {
+        path: Str,
+        result: anyerror!Match = undefined,
+
+        const Match = struct { key: Hash, id: Hash };
+
+        fn identify(d: *Download, path: Str, size: u64, scan: *xet.Scan, bytes: []u8) !Match {
+            const s = d.sync;
+            const file = try d.open(path, size);
+            defer file.close(s.io);
+            const stat = try file.stat(s.io);
+            if (stat.size != size) return error.FileChanged;
+            const key = Index.key(path, stat);
+            const id = s.index.get(key) orelse blk: {
+                const result = try scan.file(s.io, file, size, bytes, .{
+                    .compute = .{ .io = s.io, .lanes = 1 },
+                    .progress = if (s.progress) |p| &p.local else null,
+                });
+                if (!xet.hash.eql(key, Index.key(path, try file.stat(s.io)))) return error.FileChanged;
+                break :blk result.id;
+            };
+            return .{ .key = key, .id = id };
+        }
+
+        fn run(d: *Download, items: []Probe, size: u64, bytes: []u8) void {
+            var scan = xet.Scan{ .allocator = gpa };
+            defer scan.deinit();
+            for (items) |*p| p.result = identify(d, p.path, size, &scan, bytes);
+        }
+    };
+
+    // Share the scan buffer across files. The last candidate stays on the
+    // ordinary path so its handle and chunk nodes can serve as a local base.
+    fn identifyBatch(d: *Download, first: *Candidate, size: usize) !bool {
+        const s = d.sync;
+        const compute = s.budget.compute orelse xet.Compute{ .io = s.io };
+        const lanes = @min(compute.lanes, xet.Compute.max_lanes);
+        if (lanes < 2) return false;
+        var items: [batch_limit]Probe = undefined;
+        const limit = @min(items.len, @max(lanes, s.buffer.len / size));
+        var rest = first;
+        var n: usize = 0;
+        while (n < limit) : (n += 1) {
+            const next = rest.next orelse break;
+            items[n] = .{ .path = rest.path };
+            rest = next;
+        }
+        if (n < 4) return false;
+
+        var group: Io.Group = .init;
+        const count = @min(n, lanes);
+        const width = s.buffer.len / count;
+        for (0..count) |i| {
+            const part = items[i * n / count .. (i + 1) * n / count];
+            const bytes = s.buffer[i * width ..][0..width];
+            group.async(compute.io, Probe.run, .{ d, part, size, bytes });
+        }
+        try group.await(compute.io);
+
+        // Only the owner updates the index and resolves duplicate IDs.
+        for (items[0..n]) |p| {
+            const hit = p.result catch |err| {
+                try optional(err);
+                continue;
+            };
+            if (!s.tree.contains(p.path)) try s.remember(hit.key, hit.id);
+            _ = try d.known.getOrPutValue(gpa, hit.id, p.path);
+        }
+        d.candidates.getPtr(size).?.* = rest;
+        return true;
+    }
+
     // Resolve each size bucket once. Never copy a candidate on size alone.
     fn source(d: *Download, id: Hash, size: u64, out: ?*Target) !?Str {
         if (d.known.get(id)) |path| return path;
         const s = d.sync;
+        var batch = false;
         while (d.candidates.get(size)) |item| {
+            if (batch and try d.identifyBatch(item, @intCast(size))) {
+                if (d.known.get(id)) |path| return path;
+                continue;
+            }
             if (item.next) |next| d.candidates.getPtr(size).?.* = next else _ = d.candidates.remove(size);
             const file = d.open(item.path, size) catch |err| {
                 try optional(err);
@@ -304,9 +381,11 @@ const Download = struct {
                 try optional(err);
                 continue;
             };
+            if (stat.size != size) continue;
             const key = Index.key(item.path, stat);
             const target = if (item.next == null) out else null;
             const cached = try s.cached(key);
+            batch = cached == null and out != null and size >= 64 << 10 and size <= Sync.rewrite_min;
             // A same-size edit may still contain useful Xorbs. Keep the
             // original handle and its nodes, never publish its ID to CAS.
             const salvage = target != null and target.?.base == null and size >= reuse_min and d.nodes_left != 0;
@@ -954,4 +1033,53 @@ test "pull finds a nested rename and preserves originals across batches without 
         try t.expectEqualStrings("rename", try tmp.dir.readFile(io, path, &buf));
     for (sync.tree.keys()[1..], 0..) |path, i|
         try t.expectEqualSlices(u8, &.{@intCast((i + 1) % n)}, try tmp.dir.readFile(io, path, &buf));
+}
+
+test "a cold search skips vanished donors, verifies a batch hit and keeps the last base" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var hub: Hub = .{ .http = .{ .allocator = gpa, .io = io }, .origin = "", .bearer = null };
+    defer hub.http.deinit();
+    var index: Index = .{};
+    var sync: Sync = .{
+        .io = io,
+        .arena = a,
+        .hub = &hub,
+        .tree = .empty,
+        .buffer = try a.create(Sync.Buffer),
+        .index = &index,
+        .load_index = false,
+        .save_index = true,
+        .dry = false,
+        .cache = true,
+        .checksum = false,
+    };
+    defer sync.scan.deinit();
+    var d = Download{ .sync = &sync, .root = tmp.dir };
+    defer d.deinit();
+    const data = try a.alloc(u8, reuse_min);
+    @memset(data, 0);
+    for ([_]Str{ "base", "a", "b", "c", "gone", "first" }, 0..) |name, i| {
+        data[0] = @intCast(i);
+        if (!std.mem.eql(u8, name, "gone"))
+            try tmp.dir.writeFile(io, .{ .sub_path = name, .data = data });
+        try d.offer(name, data.len);
+    }
+    const file = try tmp.dir.openFile(io, "b", .{});
+    defer file.close(io);
+    const id = (try sync.scanFile(file, data.len, .{})).id;
+    const want = Want{ .path = "out", .file = &.{ .id = id, .size = data.len, .mtime = null }, .local = null };
+    var target: Target = undefined;
+    try target.open(io, .{ .dir = tmp.dir }, want, &.{});
+    defer target.close(io);
+    try t.expect(try target.request(&d, want) == null);
+    try t.expectEqual(data.len, target.writer.logicalPos());
+    try t.expectEqualStrings("b", d.known.get(id).?);
+    try t.expectEqualStrings("base", d.candidates.get(data.len).?.path);
+    try t.expectEqual(4, index.records.items.len);
 }
