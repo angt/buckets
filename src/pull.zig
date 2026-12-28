@@ -288,13 +288,97 @@ const Download = struct {
         return parent.openFile(io, path);
     }
 
+    // A one-byte reconstruction plan describes a chunk without downloading
+    // any payload. Keep scanning until the metadata arrives, if it ever does.
+    const Cut = struct {
+        id: ?Hash = null,
+        group: Io.Group = .init,
+        ready: Io.Event = .unset,
+        offset: u64 = undefined,
+        len: usize = undefined,
+
+        const min = 8 << 10;
+        const max = xet.Scan.max_chunk_size;
+
+        fn init(d: *Download, id: Hash, size: u64) Cut {
+            // Reserve the extra request for a large search. A smaller file
+            // could still be a whole Xorb of another target.
+            if (size < 64 << 10) return .{};
+            var item = d.candidates.get(size) orelse return .{};
+            var count: u64 = 1;
+            while (count < 8 or count *| size < 256 << 20) : (count += 1)
+                item = item.next orelse return .{};
+            for (d.todo.items) |want| {
+                if (want.file.size >= size and !xet.hash.eql(want.file.id, id)) return .{};
+            }
+            return .{ .id = id };
+        }
+
+        fn lookup(c: *Cut, d: *Download, size: u64) void {
+            const client = d.connect() catch return;
+            // Avoid common headers and leave room for a non-final chunk.
+            const pos = @min(size / 2, size -| (max + 1));
+            var owned = client.getPlan(c.id.?, .{ .start = pos, .end = pos }) catch return;
+            defer owned.deinit(client.allocator);
+            const info = owned.plan;
+            if (info.terms.len != 1 or info.offset_into_first_range > pos) return;
+            const term = info.terms[0];
+            if (term.range.end - term.range.start != 1 or
+                info.offset_into_first_range >= term.unpacked_length) return;
+            c.publish(d.sync.io, size, pos - info.offset_into_first_range, term.unpacked_length);
+        }
+
+        fn publish(c: *Cut, io: Io, size: u64, begin: u64, len: usize) void {
+            // EOF can cut a chunk anywhere. A natural cut depends only on
+            // the trailing Gear window, so test the shortest legal suffix.
+            // A forced cut at the size limit requires the entire chunk.
+            if (begin != 0 and begin < min) return;
+            if (len < min or len > max or len >= size -| begin) return;
+            c.len = if (len == max) max else min;
+            c.offset = begin + len - c.len;
+            c.ready.set(io);
+        }
+
+        // A negative entry is specific to both the local stat key and the
+        // requested ID. Never put it in the file identity namespace.
+        fn missKey(key: Hash) Hash {
+            return xet.hash.keyed(key, "buckets miss");
+        }
+
+        fn rejects(c: *const Cut, s: *Sync, key: Hash, file: Io.File, buf: []u8) !bool {
+            const id = c.id orelse return false;
+            if (s.index.old.count() != 0) {
+                if (s.index.get(missKey(key))) |miss| if (xet.hash.eql(id, miss)) return true;
+            }
+            if (!c.ready.isSet()) return false;
+            const bytes = buf[0..c.len];
+            const n = file.readPositionalAll(s.io, bytes, c.offset) catch |err| {
+                try optional(err);
+                return false;
+            };
+            // A matching cut never establishes identity. Verify every survivor.
+            return n == bytes.len and !xet.chunker.isCompleteChunk(bytes);
+        }
+
+        fn remember(c: *const Cut, s: *Sync, key: Hash) !void {
+            if (s.save_index) try s.remember(missKey(key), c.id.?);
+        }
+    };
+
     const Probe = struct {
         path: Str,
         result: anyerror!Match = undefined,
 
-        const Match = struct { key: Hash, id: Hash };
+        const Match = struct { key: Hash, id: ?Hash };
 
-        fn identify(d: *Download, path: Str, size: u64, scan: *xet.Scan, bytes: []u8) !Match {
+        fn identify(
+            d: *Download,
+            path: Str,
+            size: u64,
+            scan: *xet.Scan,
+            bytes: []u8,
+            cut: *const Cut,
+        ) !Match {
             const s = d.sync;
             const file = try d.open(path, size);
             defer file.close(s.io);
@@ -302,6 +386,7 @@ const Download = struct {
             if (stat.size != size) return error.FileChanged;
             const key = Index.key(path, stat);
             const id = s.index.get(key) orelse blk: {
+                if (try cut.rejects(s, key, file, bytes)) return .{ .key = key, .id = null };
                 const result = try scan.file(s.io, file, size, bytes, .{
                     .compute = .{ .io = s.io, .lanes = 1 },
                     .progress = if (s.progress) |p| &p.local else null,
@@ -312,16 +397,16 @@ const Download = struct {
             return .{ .key = key, .id = id };
         }
 
-        fn run(d: *Download, items: []Probe, size: u64, bytes: []u8) void {
+        fn run(d: *Download, items: []Probe, size: u64, bytes: []u8, cut: *const Cut) void {
             var scan = xet.Scan{ .allocator = gpa };
             defer scan.deinit();
-            for (items) |*p| p.result = identify(d, p.path, size, &scan, bytes);
+            for (items) |*p| p.result = identify(d, p.path, size, &scan, bytes, cut);
         }
     };
 
     // Share the scan buffer across files. The last candidate stays on the
     // ordinary path so its handle and chunk nodes can serve as a local base.
-    fn identifyBatch(d: *Download, first: *Candidate, size: usize) !bool {
+    fn identifyBatch(d: *Download, first: *Candidate, size: usize, cut: *const Cut) !bool {
         const s = d.sync;
         const compute = s.budget.compute orelse xet.Compute{ .io = s.io };
         const lanes = @min(compute.lanes, xet.Compute.max_lanes);
@@ -343,7 +428,7 @@ const Download = struct {
         for (0..count) |i| {
             const part = items[i * n / count .. (i + 1) * n / count];
             const bytes = s.buffer[i * width ..][0..width];
-            group.async(compute.io, Probe.run, .{ d, part, size, bytes });
+            group.async(compute.io, Probe.run, .{ d, part, size, bytes, cut });
         }
         try group.await(compute.io);
 
@@ -353,8 +438,12 @@ const Download = struct {
                 try optional(err);
                 continue;
             };
-            if (!s.tree.contains(p.path)) try s.remember(hit.key, hit.id);
-            _ = try d.known.getOrPutValue(gpa, hit.id, p.path);
+            const id = hit.id orelse {
+                try cut.remember(s, hit.key);
+                continue;
+            };
+            if (!s.tree.contains(p.path)) try s.remember(hit.key, id);
+            _ = try d.known.getOrPutValue(gpa, id, p.path);
         }
         d.candidates.getPtr(size).?.* = rest;
         return true;
@@ -365,8 +454,11 @@ const Download = struct {
         if (d.known.get(id)) |path| return path;
         const s = d.sync;
         var batch = false;
+        var tried = false;
+        var cut: Cut = if (out != null) Cut.init(d, id, size) else .{};
+        defer cut.group.cancel(s.io);
         while (d.candidates.get(size)) |item| {
-            if (batch and try d.identifyBatch(item, @intCast(size))) {
+            if (batch and try d.identifyBatch(item, @intCast(size), &cut)) {
                 if (d.known.get(id)) |path| return path;
                 continue;
             }
@@ -385,6 +477,10 @@ const Download = struct {
             const key = Index.key(item.path, stat);
             const target = if (item.next == null) out else null;
             const cached = try s.cached(key);
+            if (cached == null and target == null and try cut.rejects(s, key, file, s.buffer)) {
+                try cut.remember(s, key);
+                continue;
+            }
             batch = cached == null and out != null and size >= 64 << 10 and size <= Sync.rewrite_min;
             // A same-size edit may still contain useful Xorbs. Keep the
             // original handle and its nodes, never publish its ID to CAS.
@@ -413,6 +509,10 @@ const Download = struct {
             if (!s.tree.contains(item.path)) try s.remember(key, actual);
             _ = try d.known.getOrPutValue(gpa, actual, item.path);
             if (xet.hash.eql(id, actual)) return item.path;
+            if (!tried and cut.id != null and cached == null) {
+                tried = true;
+                cut.group.concurrent(s.io, Cut.lookup, .{ &cut, d, size }) catch {};
+            }
         }
         return null;
     }
@@ -460,25 +560,30 @@ const Download = struct {
         return false;
     }
 
-    fn fetch(d: *Download, requests: []const Output, more: bool) !void {
+    fn connect(d: *Download) !*xet.Client {
         if (d.client == null or d.sync.expiring()) {
-            // Equal IDs already share a verified stream. Only keep decoded
-            // data when a different file can benefit from it.
-            if (d.sync.cache and d.cache == null and (more or distinct(requests)))
-                d.cache = try xet.Cache.init(gpa, d.sync.io, .{});
             const fresh = try d.sync.connect(false);
             if (d.client) |*client| client.deinit();
             d.client = fresh;
-            if (d.cache) |*cache| d.client.?.cache = cache;
         }
-        d.client.?.files = if (d.candidates.count() != 0 or d.known.count() != 0 or d.pinned.count() != 0)
+        return &d.client.?;
+    }
+
+    fn fetch(d: *Download, requests: []const Output, more: bool) !void {
+        // Equal IDs already share a verified stream. Only keep decoded
+        // data when a different file can benefit from it.
+        if (d.sync.cache and d.cache == null and (more or distinct(requests)))
+            d.cache = try xet.Cache.init(gpa, d.sync.io, .{});
+        const client = try d.connect();
+        if (d.cache) |*cache| client.cache = cache;
+        client.files = if (d.candidates.count() != 0 or d.known.count() != 0 or d.pinned.count() != 0)
             .{ .context = d, .find_fn = find }
         else
             null;
         defer d.clearOpened();
         const s = d.sync;
         const jobs: ?usize = if (requests.len == 1) null else if (!s.cache) 8 else if (requests.len > batch_limit) 12 else null;
-        try d.client.?.downloadManyConcurrent(requests, s.batch_jobs orelse jobs);
+        try client.downloadManyConcurrent(requests, s.batch_jobs orelse jobs);
     }
 
     fn needsScratch(d: *const Download) bool {
@@ -1082,4 +1187,31 @@ test "a cold search skips vanished donors, verifies a batch hit and keeps the la
     try t.expectEqualStrings("b", d.known.get(id).?);
     try t.expectEqualStrings("base", d.candidates.get(data.len).?.path);
     try t.expectEqual(4, index.records.items.len);
+}
+
+test "the donor filter accepts every interior Xet cut and ignores EOF" {
+    const t = std.testing;
+    const Cut = Download.Cut;
+    const data = try t.allocator.alloc(u8, 4 << 20);
+    defer t.allocator.free(data);
+    var random = std.Random.DefaultPrng.init(42);
+    random.random().bytes(data);
+    @memset(data[0 .. 2 * Cut.max], 0);
+    const chunks = try xet.chunker.chunkBuffer(t.allocator, data);
+    defer t.allocator.free(chunks);
+    var begin: usize = 0;
+    var natural: usize = 0;
+    var forced: usize = 0;
+    for (chunks) |chunk| {
+        var cut: Cut = .{};
+        cut.publish(t.io, data.len, begin, chunk.data.len);
+        begin += chunk.data.len;
+        try t.expectEqual(begin != data.len, cut.ready.isSet());
+        if (!cut.ready.isSet()) continue;
+        if (chunk.data.len == Cut.max) forced += 1 else natural += 1;
+        const start: usize = @intCast(cut.offset);
+        try t.expectEqual(begin, start + cut.len);
+        try t.expect(xet.chunker.isCompleteChunk(data[start..begin]));
+    }
+    try t.expect(forced != 0 and natural != 0);
 }
