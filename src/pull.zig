@@ -317,6 +317,7 @@ const Download = struct {
         offset: u64 = undefined,
         len: usize = undefined,
         single: bool = false,
+        leaf: ?Hash = null,
 
         const min = 8 << 10;
         const max = xet.Scan.max_chunk_size;
@@ -346,6 +347,13 @@ const Download = struct {
             const term = info.terms[0];
             if (term.range.end - term.range.start != 1 or
                 info.offset_into_first_range >= term.unpacked_length) return;
+            // Only a whole, single-chunk Xorb names the leaf directly.
+            // A packed file can start at zero too, so validate the root once.
+            if (term.range.start == 0 and term.unpacked_length == size) {
+                const node: xet.hash.Node = .{ .hash = term.hash, .size = size };
+                const file_id = xet.hash.file(gpa, &.{node}) catch return;
+                if (xet.hash.eql(file_id, c.id.?)) c.leaf = term.hash;
+            }
             c.publish(d.sync.io, size, pos - info.offset_into_first_range, term.unpacked_length);
         }
 
@@ -384,6 +392,7 @@ const Download = struct {
             // Skip chunk discovery on misses. Verify survivors as usual.
             if (c.single) {
                 const node: xet.hash.Node = .{ .hash = xet.hash.data(bytes), .size = bytes.len };
+                if (c.leaf) |leaf| return !xet.hash.eql(leaf, node.hash);
                 return !xet.hash.eql(id, try xet.hash.file(gpa, &.{node}));
             }
             return !xet.chunker.isCompleteChunk(bytes);
@@ -449,7 +458,7 @@ const Download = struct {
         const small = size < 64 << 10;
         const cpus = if (small) std.Thread.getCpuCount() catch xet.Compute.max_lanes else xet.Compute.max_lanes;
         const lanes = @min(compute.lanes, xet.Compute.max_lanes, cpus);
-        if (lanes < 2) return false;
+        if (lanes < 2 and (!small or cut.id == null)) return false;
         var items: [small_limit]Probe = undefined;
         const limit = if (small) items.len else @min(batch_limit, @max(lanes, s.buffer.len / size));
         var rest = first;
@@ -462,12 +471,15 @@ const Download = struct {
         if (n < 4) return false;
 
         var group: Io.Group = .init;
-        const count = @min(n, lanes);
-        const width = s.buffer.len / count;
+        const count = @min(n, @max(1, lanes));
+        const width = std.mem.alignBackward(usize, s.buffer.len / count, std.atomic.cache_line);
         for (0..count) |i| {
             const part = items[i * n / count .. (i + 1) * n / count];
             const bytes = s.buffer[i * width ..][0..width];
-            group.async(compute.io, Probe.run, .{ d, part, size, bytes, cut });
+            if (i + 1 == count)
+                Probe.run(d, part, size, bytes, cut)
+            else
+                group.async(compute.io, Probe.run, .{ d, part, size, bytes, cut });
         }
         try group.await(compute.io);
 
@@ -1284,4 +1296,8 @@ test "one chunk rejects different candidates and keeps a possible donor" {
     try t.expect(!try cut.rejects(&sync, xet.hash.zero, file, bytes));
     try file.writePositionalAll(io, "x", bytes.len - 1);
     try t.expect(try cut.rejects(&sync, xet.hash.zero, file, bytes));
+    cut.leaf = result.data.chunks[0].hash;
+    try t.expect(try cut.rejects(&sync, xet.hash.zero, file, bytes));
+    try file.writePositionalAll(io, "\x00", bytes.len - 1);
+    try t.expect(!try cut.rejects(&sync, xet.hash.zero, file, bytes));
 }

@@ -212,7 +212,7 @@ fn run(init: std.process.Init) !void {
         .tree = tree,
         .budget = .{ .requests = opts.jobs orelse 16 },
         .batch_jobs = opts.jobs,
-        .buffer = try arena.create(Sync.Buffer),
+        .buffer = &(try arena.alignedAlloc(Sync.Buffer, .fromByteUnits(std.atomic.cache_line), 1))[0],
         .index = &index,
         .load_index = !opts.checksum and index.dir != null,
         .save_index = !partial and index.dir != null,

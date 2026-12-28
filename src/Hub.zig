@@ -241,7 +241,7 @@ fn send(h: *Hub, arena: Allocator, path: Str, action: Request) !std.http.Client.
         .redirect_behavior = .unhandled,
         .headers = .{
             .authorization = if (h.bearer) |auth| .{ .override = auth } else .omit,
-            .accept_encoding = .{ .override = "identity" },
+            .accept_encoding = .{ .override = if (action == .tree) "gzip" else "identity" },
             .content_type = if (payload == null) .omit else .{ .override = content_type },
         },
     });
@@ -275,6 +275,36 @@ fn receive(req: *std.http.Client.Request, arena: Allocator, path: Str, action: s
             break;
         }
     }
-    const body = try res.reader(&.{}).allocRemaining(arena, .limited(32 << 20));
+    const encoding = res.head.content_encoding;
+    const raw = try res.reader(&.{}).allocRemaining(arena, .limited(max_body));
+    const body = switch (encoding) {
+        .identity => raw,
+        .gzip => try gunzip(arena, raw),
+        else => return error.UnsupportedEncoding,
+    };
     return .{ .body = body, .next = next };
+}
+
+const max_body = 32 << 20;
+
+fn gunzip(arena: Allocator, raw: Str) !Str {
+    var input = std.Io.Reader.fixed(raw);
+    var decoder = std.compress.flate.Decompress.init(&input, .gzip, &.{});
+    const body = try decoder.reader.allocRemaining(arena, .limited(max_body));
+    const footer = decoder.container_metadata.gzip;
+    if (input.bufferedLen() != 0 or footer.count != body.len or
+        footer.crc != std.hash.Crc32.hash(body)) return error.InvalidGzip;
+    return body;
+}
+
+test "reject a corrupt or incomplete compressed tree page" {
+    const t = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var page = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x8b\x8e\x05\x00\x29\xbb\x4c\x0d\x02\x00\x00\x00".*;
+    try t.expectEqualStrings("[]", try gunzip(a, &page));
+    try t.expectError(error.ReadFailed, gunzip(a, page[0 .. page.len - 1]));
+    page[page.len - 8] ^= 1;
+    try t.expectError(error.InvalidGzip, gunzip(a, &page));
 }
