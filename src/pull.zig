@@ -121,6 +121,7 @@ const Download = struct {
     todo: std.ArrayList(Want) = .empty,
     known: xet.hash.Map(Str) = .empty,
     candidates: std.AutoHashMapUnmanaged(u64, *Candidate) = .empty,
+    before_hint: ?*Candidate = null,
     // Ranges may be requested concurrently. A batch borrows its donors.
     mutex: Io.Mutex = .init,
     opened: xet.hash.Map(Io.File) = .empty,
@@ -253,6 +254,10 @@ const Download = struct {
         // Once a single small file has a large search, let the probes
         // classify remaining regular files at open time.
         const defer_sizes = todo.len == 1 and largest >= probe_min and largest < 64 << 10;
+        const basename = if (defer_sizes) Io.Dir.path.basename(todo[0].path) else "";
+        const time = if (defer_sizes) todo[0].file.mtime else null;
+        var hint: ?Str = null;
+        var previous: ?*Candidate = null;
         var matching: u64 = 0;
         var dirs: std.ArrayList(Str) = .empty;
         defer dirs.deinit(gpa);
@@ -284,8 +289,25 @@ const Download = struct {
                     try dirs.append(gpa, try s.arena.dupe(u8, path));
                 } else if (stat.kind == .file and stat.size != 0 and stat.size <= largest) {
                     if (stat.size == largest) matching +|= largest;
-                    try d.offer(try s.arena.dupe(u8, path), stat.size);
+                    const saved = try s.arena.dupe(u8, path);
+                    // Remember one likely rename using only metadata we already have.
+                    if (defer_sizes and hint == null and stat.size == largest and
+                        (std.mem.eql(u8, entry.name, basename) or
+                            (time != null and @abs(stat.mtime.nanoseconds - time.?.nanoseconds) < std.time.ns_per_ms)))
+                    {
+                        hint = saved;
+                        previous = d.candidates.get(largest);
+                    } else try d.offer(saved, stat.size);
                 }
+            }
+        }
+        if (hint) |path| {
+            try d.offer(path, largest);
+            const first = d.candidates.get(largest).?;
+            // Preserve the original first choice if another file followed the hint.
+            if (first.next != previous) {
+                std.mem.swap(Str, &first.path, &first.next.?.path);
+                d.before_hint = first;
             }
         }
     }
@@ -564,6 +586,10 @@ const Download = struct {
             if (!s.tree.contains(item.path)) try s.remember(key, actual);
             _ = try d.known.getOrPutValue(gpa, actual, item.path);
             if (xet.hash.eql(id, actual)) return item.path;
+            if (item == d.before_hint) {
+                batch = false;
+                continue;
+            }
             if (!tried and cut.id != null and cached == null) {
                 tried = true;
                 cut.group.concurrent(s.io, Cut.lookup, .{ &cut, d, size }) catch {};
